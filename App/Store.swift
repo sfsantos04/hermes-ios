@@ -14,6 +14,12 @@ enum HermesStoreError: Error {
         case .http(_, let m): return m
         }
     }
+
+    /// Falha transitoria que vale repetir (5xx, 429, 408).
+    var isTransient: Bool {
+        if case .http(let code, _) = self { return RetryPolicy.isTransientStatus(code) }
+        return false
+    }
 }
 
 struct SessionEnvelope: Decodable {
@@ -258,7 +264,7 @@ final class HermesStore: ObservableObject {
             throw HermesStoreError.badURL
         }
         return try await withRetry {
-            let (data, resp) = try await streamSession.data(for: makeRequest(url: url))
+            let (data, resp) = try await streamSession.data(for: makeRequest(url: url, timeout: 25))
             guard let http = resp as? HTTPURLResponse else {
                 throw HermesStoreError.network("Resposta inválida do servidor")
             }
@@ -510,40 +516,31 @@ final class HermesStore: ObservableObject {
 
     /// Cria um run duravel ligado a sessao. Repete com a mesma Idempotency-Key
     /// em falha transitoria, entao um POST que chegou mas perdeu a resposta nao duplica.
+    /// Cria um run duravel ligado a sessao. UMA tentativa com timeout curto: quem
+    /// repete e o ChatModel, sempre com a mesma Idempotency-Key (nao duplica) e sem
+    /// deixar a tela esperando 2 minutos por um socket pendurado.
     func startRun(sessionId: String, input: String, model: String?, provider: String?,
-                  idempotencyKey: String) async throws -> RunAccepted {
+                  idempotencyKey: String, timeout: TimeInterval = 12) async throws -> RunAccepted {
         guard let url = HermesEndpoint.url(base: baseURL, path: "/v1/runs") else {
             throw HermesStoreError.badURL
         }
         let payload = try JSONEncoder().encode(
             RunCreateBody(input: input, sessionId: sessionId, model: model, provider: provider))
-        let attempts = RetryPolicy.delaysSeconds.count + 1
-        var lastError: Error = HermesStoreError.network("falha de rede")
-        for attempt in 0..<attempts {
-            do {
-                var req = makeRequest(url: url, method: "POST", body: payload)
-                req.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
-                let (data, resp) = try await streamSession.data(for: req)
-                guard let http = resp as? HTTPURLResponse else {
-                    throw HermesStoreError.network("Resposta inválida do servidor")
-                }
-                guard (200..<300).contains(http.statusCode) else {
-                    throw HermesStoreError.http(http.statusCode,
-                                                friendlyError(status: http.statusCode, data: data))
-                }
-                do {
-                    return try decoder().decode(RunAccepted.self, from: data)
-                } catch {
-                    throw HermesStoreError.network("Decodificação falhou: \(Self.describe(error))")
-                }
-            } catch {
-                lastError = error
-                if !isTransient(error) || attempt == attempts - 1 { throw error }
-                let wait = RetryPolicy.delaysSeconds[attempt]
-                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
-            }
+        var req = makeRequest(url: url, method: "POST", body: payload, timeout: timeout)
+        req.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
+        let (data, resp) = try await streamSession.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw HermesStoreError.network("Resposta inválida do servidor")
         }
-        throw lastError
+        guard (200..<300).contains(http.statusCode) else {
+            throw HermesStoreError.http(http.statusCode,
+                                        friendlyError(status: http.statusCode, data: data))
+        }
+        do {
+            return try decoder().decode(RunAccepted.self, from: data)
+        } catch {
+            throw HermesStoreError.network("Decodificação falhou: \(Self.describe(error))")
+        }
     }
 
     func runStatus(_ runId: String) async throws -> RunStatus {

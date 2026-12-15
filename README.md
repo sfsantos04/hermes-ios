@@ -75,8 +75,13 @@ Resiliência para segundo plano, offline e oscilação:
   cache e avisa "Sem conexão — mostrando …". Runs ativos são retomados ao relançar.
 - **Parar/aprovar** — `POST /v1/runs/{id}/stop` e `/approval` usam o run id durável;
   um pedido de parada offline é reenviado quando a conexão volta.
-- **Retry** — `GET`/`DELETE` e o `POST /v1/runs` repetem em falha transitória
-  (timeout, conexão perdida, 5xx/429) com backoff de 1,5 s e 4 s.
+- **Retry** — `GET`/`DELETE` repetem em falha transitória (timeout, conexão perdida,
+  5xx/429) com backoff de 1,5 s e 4 s e timeout de 25 s por tentativa.
+- **Envio que não falha por conexão** — o `POST /v1/runs` tem timeout de 12 s e é
+  repetido pelo app com a MESMA `Idempotency-Key` até o servidor aceitar (uma vez
+  aceito, o servidor devolve o mesmo `run_id`, sem duplicar). Enquanto isso a tela
+  não trava nem mostra erro: fica "Aguardando conexão para enviar…" e dispara
+  sozinha quando o servidor responde; o botão de parar cancela.
 - **Diagnóstico** — Ajustes mede `health` e `sessions` em ms na hora.
 
 ## Conexão que não derruba o agente

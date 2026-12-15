@@ -130,25 +130,46 @@ final class ChatModel: ObservableObject {
         }
     }
 
+    private func isTransient(_ error: Error) -> Bool {
+        if let storeError = error as? HermesStoreError { return storeError.isTransient }
+        return RetryPolicy.isTransient(error)
+    }
+
+    /// Envia o turno repetindo o MESMO POST (mesma Idempotency-Key) ate o servidor
+    /// aceitar. Enquanto a conexao esta instavel, a tela nao trava nem mostra erro:
+    /// fica "aguardando conexao para enviar" e dispara sozinha quando o servidor responder.
     private func startRun(text: String, idempotencyKey: String) async {
-        do {
-            let accepted = try await store.startRun(sessionId: session.id, input: text,
-                                                     model: currentModel, provider: currentProvider,
-                                                     idempotencyKey: idempotencyKey)
-            runId = accepted.runId
-            lastSeq = nil
-            store.saveActiveRun(sessionId: session.id, runId: accepted.runId, lastSeq: nil)
-            statusLine = "Executando…"
-            await followRun(accepted.runId)
-        } catch {
-            if Task.isCancelled {
-                finishTurn(reload: false)
+        var attempt = 0
+        while !Task.isCancelled {
+            do {
+                let accepted = try await store.startRun(sessionId: session.id, input: text,
+                                                         model: currentModel, provider: currentProvider,
+                                                         idempotencyKey: idempotencyKey)
+                connectionNote = nil
+                runId = accepted.runId
+                lastSeq = nil
+                store.saveActiveRun(sessionId: session.id, runId: accepted.runId, lastSeq: nil)
+                statusLine = "Executando…"
+                await followRun(accepted.runId)
                 return
+            } catch {
+                if Task.isCancelled { break }
+                if !isTransient(error) {
+                    errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
+                    isRunning = false
+                    statusLine = nil
+                    connectionNote = nil
+                    return
+                }
+                attempt += 1
+                let wait = min(6.0, 0.8 * Double(attempt))
+                connectionNote = "Conexão instável — o envio dispara sozinho quando o servidor responder."
+                statusLine = "Aguardando conexão para enviar…"
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
             }
-            errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
-            isRunning = false
-            statusLine = nil
-            connectionNote = nil
+        }
+        if Task.isCancelled {
+            finishTurn(reload: true)
         }
     }
 
@@ -472,7 +493,7 @@ final class ChatModel: ObservableObject {
             }
         } else {
             streamTask?.cancel()
-            finishTurn(reload: false)
+            finishTurn(reload: true)
         }
     }
 
