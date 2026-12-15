@@ -79,6 +79,24 @@ Resiliência para segundo plano, offline e oscilação:
   (timeout, conexão perdida, 5xx/429) com backoff de 1,5 s e 4 s.
 - **Diagnóstico** — Ajustes mede `health` e `sessions` em ms na hora.
 
+## Conexão que não derruba o agente
+
+Igual ao CLI, o trabalho roda no container (processo do gateway) e não dentro do app.
+A conexão do app é só observação:
+
+- `POST /v1/runs` recebe 202 com `run_id`; a partir daí o turno pertence ao servidor.
+  Se o app for suspenso, ficar sem rede, trocar Wi-Fi↔5G ou for fechado, o agente
+  continua — inclusive usando ferramentas. Provado ao vivo: run com `terminal`
+  (`sleep 4`) sem nenhum cliente assinando terminou `completed` e gravou a saída.
+- Ao voltar (`scenePhase == .active`) ou quando a rede muda (`NWPathMonitor`), o app
+  cancela o stream antigo (que pode estar preso num socket meio-aberto) e reabre
+  `GET /v1/runs/{id}/events` com `Last-Event-ID`; o servidor faz replay do `seq`
+  seguinte até o fim.
+- Keepalive do servidor chega a cada 10 s; o app usa timeout de inatividade de 35 s
+  no SSE, então socket meio-aberto é detectado e reaberto em segundos, não em minutos.
+- Se o buffer de eventos (1000 eventos / 300 s) já expirou, o app consulta
+  `GET /v1/runs/{id}` (status guardado por 1 h) e aplica o resultado final.
+
 ## Estrutura
 
 ```

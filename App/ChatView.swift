@@ -126,7 +126,7 @@ struct ChatView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                model.resumeIfNeeded()
+                model.reattachOnForeground()
             }
         }
     }

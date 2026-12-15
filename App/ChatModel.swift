@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Combine
 
 struct LiveTool: Identifiable, Equatable {
     enum State { case running, done, failed }
@@ -44,11 +45,19 @@ final class ChatModel: ObservableObject {
     private var lastSeq: Int?
     private var stopRequested = false
     private var streamTask: Task<Void, Never>?
+    private var networkCancellable: AnyCancellable?
 
     init(session: HermesSession, store: HermesStore) {
         self.session = session
         self.store = store
         self.currentModel = session.model
+        // Troca de rede (Wi-Fi <-> 5G) ou fim do modo aviao: reata o stream na hora,
+        // sem esperar o socket antigo morrer por timeout.
+        networkCancellable = store.$networkGeneration
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.reattachOnForeground()
+            }
     }
 
     var modelLabel: String {
@@ -153,7 +162,7 @@ final class ChatModel: ObservableObject {
                 stopRequested = false
             }
             if failures > 0 {
-                connectionNote = "Sem conexão — reconectando…"
+                connectionNote = "Reconectando ao run…"
             }
             do {
                 let finished = try await streamEvents(runId: runId)
@@ -173,7 +182,7 @@ final class ChatModel: ObservableObject {
             }
             if Task.isCancelled { return }
             let wait = min(10.0, pow(2.0, Double(min(failures, 4))))
-            connectionNote = "Sem conexão — reconectando em \(Int(wait))s…"
+            connectionNote = "Conexão caiu — o agente continua no servidor; reconecto em \(Int(wait))s…"
             statusLine = "Reconectando…"
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
         }
@@ -184,7 +193,10 @@ final class ChatModel: ObservableObject {
         guard let url = HermesEndpoint.url(base: store.baseURL, path: "/v1/runs/\(runId)/events") else {
             throw HermesStoreError.badURL
         }
-        var req = store.makeRequest(url: url, accept: "text/event-stream", timeout: 600)
+        // Keepalive do servidor chega a cada 10 s; 35 s de silencio significa socket
+        // meio-aberto (ex.: depois do app ficar suspenso). O timeout derruba e o loop
+        // reabre com Last-Event-ID. O run no servidor nao e afetado.
+        var req = store.makeRequest(url: url, accept: "text/event-stream", timeout: 35)
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         if let seq = lastSeq {
             req.setValue("\(seq)", forHTTPHeaderField: "Last-Event-ID")
@@ -356,10 +368,11 @@ final class ChatModel: ObservableObject {
         }
     }
 
-    /// Retoma um run ativo salvo em disco (app voltou do background ou foi reaberto).
-    func resumeIfNeeded() {
-        guard !isRunning else { return }
-        guard let active = store.activeRun(for: session.id) else { return }
+    /// Cancela o stream atual (que pode estar preso num socket meio-aberto) e
+    /// assina o run ativo de novo, com Last-Event-ID. O run no servidor nao para.
+    private func attach(to active: ActiveRunRecord) {
+        streamTask?.cancel()
+        streamTask = nil
         isRunning = true
         errorText = nil
         connectionNote = nil
@@ -375,6 +388,26 @@ final class ChatModel: ObservableObject {
             guard let self else { return }
             if await self.checkTerminal(runId: active.runId) { return }
             await self.followRun(active.runId)
+        }
+    }
+
+    /// Retoma um run ativo salvo em disco (app foi reaberto).
+    func resumeIfNeeded() {
+        guard !isRunning else { return }
+        guard let active = store.activeRun(for: session.id) else { return }
+        attach(to: active)
+    }
+
+    /// Chamado quando o app volta ao ativo ou a rede muda.
+    /// Se ha run ativo, cancela o stream antigo e reata na hora; se nao ha, atualiza a conversa.
+    func reattachOnForeground() {
+        if let active = store.activeRun(for: session.id) {
+            attach(to: active)
+        } else if !isRunning {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.reloadMessages()
+            }
         }
     }
 

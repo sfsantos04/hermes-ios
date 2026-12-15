@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Network
 
 enum HermesStoreError: Error {
     case badURL
@@ -39,12 +40,16 @@ final class HermesStore: ObservableObject {
     @Published var showCron: Bool
     @Published var errorText: String?
     @Published var modelOptions: ModelOptions?
+    /// Incrementa a cada mudanca de rede utilizavel (Wi-Fi <-> celular, volta do aviao).
+    @Published var networkGeneration = 0
 
     private(set) var apiKey: String
     private var offset = 0
     private let pageSize = 50
     private var activeRuns: [String: ActiveRunRecord]
     let streamSession: URLSession
+    private let pathMonitor = NWPathMonitor()
+    private let monitorQueue = DispatchQueue(label: "br.sfsantos.hermes.network")
 
     private init() {
         let defaults = UserDefaults.standard
@@ -60,6 +65,15 @@ final class HermesStore: ObservableObject {
         config.timeoutIntervalForResource = 3600
         config.waitsForConnectivity = true
         streamSession = URLSession(configuration: config)
+
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let usable = path.status == .satisfied
+            Task { @MainActor in
+                guard let self, usable else { return }
+                self.networkGeneration += 1
+            }
+        }
+        pathMonitor.start(queue: monitorQueue)
     }
 
     // MARK: - Local cache (offline) e runs ativos
