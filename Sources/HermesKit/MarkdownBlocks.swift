@@ -17,7 +17,10 @@ public enum MarkdownParser {
 
         func flushParagraph() {
             if !paragraph.isEmpty {
-                blocks.append(.paragraph(paragraph.joined(separator: "\n")))
+                let joined = paragraph.joined(separator: "\n")
+                if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    blocks.append(.paragraph(joined))
+                }
                 paragraph = []
             }
         }
