@@ -138,10 +138,10 @@ final class HermesKitTests: XCTestCase {
     func testSSEParserCRLFAndMultilineData() {
         var parser = SSEParser()
         var got: [SSEEvent] = []
-        got.append(contentsOf: parser.consume(line: "event: approval.request\r"))
-        got.append(contentsOf: parser.consume(line: "data: {\"run_id\":\"run_1\",\r"))
-        got.append(contentsOf: parser.consume(line: "data: \"command\":\"ls\"}\r"))
-        got.append(contentsOf: parser.consume(line: "\r"))
+        for line in ["event: approval.request\r", "data: {\"run_id\":\"run_1\",\r",
+                     "data: \"command\":\"ls\"}\r", "\r"] {
+            if let ev = parser.consume(line: line) { got.append(ev) }
+        }
         XCTAssertEqual(got.count, 1)
         XCTAssertEqual(got[0].event, "approval.request")
         XCTAssertEqual(got[0].data, "{\"run_id\":\"run_1\",\n\"command\":\"ls\"}")
