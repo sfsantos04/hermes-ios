@@ -328,7 +328,7 @@ public struct RunInputPart: Encodable {
     public let text: String?
     public let imageURL: String?
 
-    enum CodingKeys: String, CodingKey { case type, text, imageURL }
+    enum CodingKeys: String, CodingKey { case type, text, imageURL = "image_url" }
     private enum ImageKeys: String, CodingKey { case url }
 
     public static func makeText(_ value: String) -> RunInputPart {
