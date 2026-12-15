@@ -126,6 +126,21 @@ public struct HermesMessage: Codable, Identifiable, Hashable {
         self.reasoning = reasoning
         self.displayKind = nil
     }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(id, forKey: .id)
+        try c.encode(role, forKey: .role)
+        try c.encode(content, forKey: .content)
+        try c.encodeIfPresent(toolCallId, forKey: .toolCallId)
+        try c.encodeIfPresent(toolCalls, forKey: .toolCalls)
+        try c.encodeIfPresent(toolName, forKey: .toolName)
+        try c.encodeIfPresent(timestamp, forKey: .timestamp)
+        try c.encodeIfPresent(tokenCount, forKey: .tokenCount)
+        try c.encodeIfPresent(finishReason, forKey: .finishReason)
+        try c.encodeIfPresent(reasoning, forKey: .reasoning)
+        try c.encodeIfPresent(displayKind, forKey: .displayKind)
+    }
 }
 
 public struct Pagination: Decodable {
