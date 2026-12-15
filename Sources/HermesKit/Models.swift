@@ -379,7 +379,7 @@ public struct RunCreateBody: Encodable {
         var list: [RunInputPart] = [.makeText(trimmed.isEmpty ? "Analise a imagem anexada." : trimmed)]
         list.append(contentsOf: images.map { RunInputPart.makeImage(dataURL: $0) })
         self.inputText = text
-        self.parts = list
+        self.parts = images.isEmpty ? nil : list
         self.sessionId = sessionId
         self.model = model
         self.provider = provider

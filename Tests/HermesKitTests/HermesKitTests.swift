@@ -340,18 +340,23 @@ final class HermesKitTests: XCTestCase {
         XCTAssertTrue(body.contains("\"provider\":\"p\""))
 
         // Multi-part: texto + imagem data URL no formato OpenAI (role/content array).
-        let withImage = String(decoding: try JSONEncoder().encode(
+        let withImage = try JSONEncoder().encode(
             RunCreateBody(text: "veja", images: ["data:image/jpeg;base64,AAAA"],
-                          sessionId: "s1", model: "m", provider: "pr")), as: UTF8.self)
-        XCTAssertTrue(withImage.contains("\"role\":\"user\""))
-        XCTAssertTrue(withImage.contains("\"type\":\"image_url\""))
-        XCTAssertTrue(withImage.contains("\"image_url\":{\"url\":\"data:image/jpeg;base64,AAAA\"}"))
-        XCTAssertTrue(withImage.contains("\"type\":\"text\",\"text\":\"veja\""))
+                          sessionId: "s1", model: "m", provider: "pr"))
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: withImage) as? [String: Any])
+        let arr = try XCTUnwrap(obj["input"] as? [[String: Any]])
+        XCTAssertEqual(arr.first?["role"] as? String, "user")
+        let content = try XCTUnwrap(arr.first?["content"] as? [[String: Any]])
+        XCTAssertEqual(content.first?["type"] as? String, "text")
+        XCTAssertEqual(content.first?["text"] as? String, "veja")
+        XCTAssertEqual(content.last?["type"] as? String, "image_url")
+        let img = try XCTUnwrap(content.last?["image_url"] as? [String: Any])
+        XCTAssertEqual(img["url"] as? String, "data:image/jpeg;base64,AAAA")
 
         // Sem imagens continua mandando input como string.
-        let plain = String(decoding: try JSONEncoder().encode(
-            RunCreateBody(text: "oi", images: [], sessionId: nil)), as: UTF8.self)
-        XCTAssertTrue(plain.contains("\"input\":\"oi\""))
+        let plain = try JSONEncoder().encode(RunCreateBody(text: "oi", images: [], sessionId: nil))
+        let plainObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: plain) as? [String: Any])
+        XCTAssertEqual(plainObj["input"] as? String, "oi")
 
         let env = SSEPayloadDecoder.decode(RunEnvelope.self, from: SSEEvent(event: "message",
             data: "{\"event\":\"message.delta\",\"run_id\":\"run_abc\",\"timestamp\":1797349250.0,\"delta\":\"oi\",\"seq\":3}"))
