@@ -59,12 +59,16 @@ final class HermesStore: ObservableObject {
 
     private init() {
         let defaults = UserDefaults.standard
-        baseURL = defaults.string(forKey: "hermes.baseURL") ?? ""
-        showCron = defaults.bool(forKey: "hermes.showCron")
-        apiKey = Keychain.load() ?? ""
-        configured = HermesEndpoint.normalizedBase(baseURL) != nil && !apiKey.isEmpty
+        let storedBase = defaults.string(forKey: "hermes.baseURL") ?? ""
+        let storedCron = defaults.bool(forKey: "hermes.showCron")
+        let storedKey = Keychain.load() ?? ""
+        let storedRuns = Self.readCache([String: ActiveRunRecord].self, file: "active_runs.json") ?? [:]
+        baseURL = storedBase
+        showCron = storedCron
+        apiKey = storedKey
+        configured = HermesEndpoint.normalizedBase(storedBase) != nil && !storedKey.isEmpty
         _sessions = Published(initialValue: Self.readCache([HermesSession].self, file: "sessions.json") ?? [])
-        activeRuns = Self.readCache([String: ActiveRunRecord].self, file: "active_runs.json") ?? [:]
+        activeRuns = storedRuns
 
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 600
