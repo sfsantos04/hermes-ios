@@ -10,10 +10,13 @@ navegador estão na mesma lista aqui.
 - **Sessões** — lista com título, prévia, nº de mensagens, modelo, custo estimado,
   tempo relativo; busca local; fixar/desafixar; renomear; apagar; carregar mais;
   puxar para atualizar; opção de mostrar/ocultar sessões de cron.
-- **Chat com streaming SSE** — `POST /api/sessions/{id}/chat/stream`, com
-  `run.started`, `message.started`, `assistant.delta`, `tool.progress`,
-  `tool.started/completed/failed`, `assistant.commentary`, `assistant.completed`,
-  `run.completed/cancelled/failed`, `error`, `done`.
+- **Chat por runs duráveis (`/v1/runs`)** — o turno roda no servidor e o app
+  acompanha por `GET /v1/runs/{id}/events` (SSE com `seq`/`Last-Event-ID`) ou
+  `GET /v1/runs/{id}`. Eventos: `message.delta`, `message.interim`,
+  `reasoning.available`, `tool.started`, `tool.completed` (com `error`),
+  `approval.request`, `run.completed/failed/cancelled/interrupted`. O POST usa
+  `Idempotency-Key` (retry não duplica) e o run é gravado na sessão
+  (`session_id` no corpo).
 - **Worklog de ferramentas** — chamadas e resultados agrupados em cartão
   expansível (argumentos e saída formatados, truncados).
 - **Raciocínio** — `reasoning` / `tool.progress _thinking` em bloco recolhível.
@@ -58,13 +61,23 @@ lê o `state.db` local. `hermes gateway attach --json` (protocolo WebSocket
 o subcomando `attach` nem existe. Então, para um cliente remoto, o caminho mais
 próximo do CLI é o gateway API no 8642, que é o que este app usa.
 
-Resiliência para oscilação do servidor:
+Resiliência para segundo plano, offline e oscilação:
 
-- `GET`/`DELETE` repetem em falha transitória (timeout, conexão perdida, 5xx/429)
-  com backoff de 1,5 s e 4 s; `POST` não repete para não duplicar efeitos.
-- Se o stream SSE cai no meio de um turno, o app avisa e recarrega a conversa
-  do servidor em vez de mostrar só erro.
-- Ajustes → Diagnóstico mede `health` e `sessions` em ms na hora.
+- **Run durável** — mensagens vão para `POST /v1/runs {input, session_id, model, provider}`
+  (202 `{run_id}`) com `Idempotency-Key`; o turno continua no servidor mesmo que o
+  app seja suspenso, perca rede ou seja fechado.
+- **Reconexão com replay** — o app guarda o último `seq` por sessão em disco e
+  reabre `GET /v1/runs/{id}/events` com `Last-Event-ID`; ao voltar do background
+  (`scenePhase == .active`) ou ao abrir o app, `resumeIfNeeded()` consulta
+  `GET /v1/runs/{id}` e retoma ou aplica o resultado final.
+- **Offline** — lista de sessões, transcrições (últimas 800 mensagens por sessão)
+  e runs ativos ficam em `Application Support/HermesCache`; o app abre mostrando o
+  cache e avisa "Sem conexão — mostrando …". Runs ativos são retomados ao relançar.
+- **Parar/aprovar** — `POST /v1/runs/{id}/stop` e `/approval` usam o run id durável;
+  um pedido de parada offline é reenviado quando a conexão volta.
+- **Retry** — `GET`/`DELETE` e o `POST /v1/runs` repetem em falha transitória
+  (timeout, conexão perdida, 5xx/429) com backoff de 1,5 s e 4 s.
+- **Diagnóstico** — Ajustes mede `health` e `sessions` em ms na hora.
 
 ## Estrutura
 
@@ -90,10 +103,12 @@ project.yml          projeto XcodeGen
 ## Verificação
 
 - `python3 tools/check_swift.py` — balanceamento de `App/`, `Sources/`, `Tests/`.
-- `python3 tools/conformance.py` — 37 checagens contra o gateway real
+- `python3 tools/conformance.py` — 46 checagens contra o gateway real
   (health, auth 401, capabilities, models, model options, sessões, criar/patchear/
-  apagar, lock de modelo, SSE completo, paginação `order=latest`, fork, stop real).
-  Resultado medido: **37 PASS, 0 FAIL**.
+  apagar, lock de modelo, SSE da sessão, paginação `order=latest`, stop real, fork,
+  e o fluxo `/v1/runs`: queda no meio do stream, replay com `Last-Event-ID`,
+  status terminal, mensagens gravadas e `Idempotency-Key`). Resultado medido:
+  **46 PASS, 0 FAIL**.
 - CI: job `core` roda `swift build && swift test` no `ubuntu-latest`;
   job `ipa` compila no `macos-15` com XcodeGen + `xcodebuild` sem assinatura e
   publica o IPA + sha256 como release.
@@ -102,7 +117,8 @@ project.yml          projeto XcodeGen
 
 - Compilação Swift deste repo no host local (sem Swift instalado; roda no CI).
 - Build do app e geração do IPA (acontece no job macOS do Actions).
-- Instalação e teste no aparelho.
+- Instalação e teste no aparelho — inclusive o ciclo background → foreground e
+  modo avião, que só dá para exercitar no iPhone.
 
 ## Licença
 

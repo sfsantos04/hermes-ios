@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Sessions
 
-public struct HermesSession: Decodable, Identifiable, Hashable {
+public struct HermesSession: Codable, Identifiable, Hashable {
     public let id: String
     public let source: String?
     public let model: String?
@@ -54,12 +54,12 @@ public struct ContentPart: Decodable {
     public let text: String?
 }
 
-public struct FunctionCall: Decodable, Hashable {
+public struct FunctionCall: Codable, Hashable {
     public let name: String?
     public let arguments: String?
 }
 
-public struct ToolCall: Decodable, Hashable, Identifiable {
+public struct ToolCall: Codable, Hashable, Identifiable {
     public let id: String?
     public let callId: String?
     public let type: String?
@@ -70,7 +70,7 @@ public struct ToolCall: Decodable, Hashable, Identifiable {
     public var arguments: String { function?.arguments ?? "" }
 }
 
-public struct HermesMessage: Decodable, Identifiable, Hashable {
+public struct HermesMessage: Codable, Identifiable, Hashable {
     public let id: Int?
     public let role: String
     public let content: String
@@ -304,4 +304,85 @@ public struct ApprovalBody: Encodable {
         self.choice = choice
         self.requestId = requestId
     }
+}
+
+// MARK: - Durable runs (/v1/runs)
+
+public struct RunCreateBody: Encodable {
+    public let input: String
+    public let sessionId: String?
+    public let model: String?
+    public let provider: String?
+
+    enum CodingKeys: String, CodingKey {
+        case input
+        case sessionId = "session_id"
+        case model, provider
+    }
+
+    public init(input: String, sessionId: String?, model: String? = nil, provider: String? = nil) {
+        self.input = input
+        self.sessionId = sessionId
+        self.model = model
+        self.provider = provider
+    }
+}
+
+public struct RunAccepted: Decodable {
+    public let runId: String
+    public let status: String?
+    public let replayed: Bool?
+}
+
+public struct RunStatus: Decodable {
+    public let runId: String?
+    public let status: String?
+    public let output: String?
+    public let error: String?
+    public let completed: Bool?
+    public let partial: Bool?
+    public let interrupted: Bool?
+    public let sessionId: String?
+    public let runtime: RuntimeInfo?
+}
+
+public struct RunEnvelope: Decodable {
+    public let event: String?
+    public let seq: Int?
+}
+
+public struct RunDeltaEvent: Decodable {
+    public let delta: String?
+}
+
+public struct RunTextEvent: Decodable {
+    public let text: String?
+}
+
+public struct RunToolEvent: Decodable {
+    public let tool: String?
+    public let preview: String?
+    public let duration: Double?
+    public let error: Bool?
+}
+
+public struct RunApprovalEvent: Decodable {
+    public let runId: String?
+    public let command: String?
+    public let description: String?
+    public let choices: [String]?
+    public let requestId: String?
+    public let messageId: String?
+}
+
+public struct RunTerminalEvent: Decodable {
+    public let output: String?
+    public let error: String?
+    public let completed: Bool?
+    public let partial: Bool?
+    public let interrupted: Bool?
+    public let reason: String?
+    public let failure: String?
+    public let runtime: RuntimeInfo?
+    public let messageId: String?
 }

@@ -17,6 +17,9 @@ struct PendingApproval: Identifiable {
     let choices: [String]
 }
 
+/// Conversa ligada a um run durável (/v1/runs).
+/// O turno roda no servidor; o app pode ir para segundo plano, ser suspenso ou ficar
+/// offline e depois retoma o mesmo run com Last-Event-ID (replay) ou consulta o status.
 @MainActor
 final class ChatModel: ObservableObject {
     let store: HermesStore
@@ -33,10 +36,13 @@ final class ChatModel: ObservableObject {
     @Published var pendingApproval: PendingApproval?
     @Published var errorText: String?
     @Published var noticeText: String?
+    @Published var connectionNote: String?
     @Published var currentModel: String?
     @Published var currentProvider: String?
 
     private var runId: String?
+    private var lastSeq: Int?
+    private var stopRequested = false
     private var streamTask: Task<Void, Never>?
 
     init(session: HermesSession, store: HermesStore) {
@@ -57,24 +63,35 @@ final class ChatModel: ObservableObject {
     func load() async {
         loading = true
         loadError = nil
+        let cached = store.cachedMessages(sessionId: session.id)
+        if !cached.isEmpty && messages.isEmpty {
+            messages = cached
+        }
         do {
             messages = try await store.fetchMessages(sessionId: session.id)
         } catch {
-            loadError = (error as? HermesStoreError)?.message ?? error.localizedDescription
+            let msg = (error as? HermesStoreError)?.message ?? error.localizedDescription
+            if messages.isEmpty {
+                loadError = msg
+            } else {
+                loadError = "Sem conexão — mostrando a conversa salva. (\(msg))"
+            }
         }
         loading = false
         if store.modelOptions == nil {
             await store.loadModelOptions()
-            if currentModel == nil || (currentModel ?? "").isEmpty {
+            if (currentModel ?? "").isEmpty {
                 currentModel = store.modelOptions?.model
                 currentProvider = store.modelOptions?.provider
             }
         }
+        resumeIfNeeded()
     }
 
     private func reloadMessages() async {
-        if let fresh = try? await store.fetchMessages(sessionId: session.id), !fresh.isEmpty {
+        if let fresh = try? await store.fetchMessages(sessionId: session.id) {
             messages = fresh
+            loadError = nil
         }
     }
 
@@ -85,133 +102,184 @@ final class ChatModel: ObservableObject {
         guard !text.isEmpty, !isRunning else { return }
         errorText = nil
         noticeText = nil
+        connectionNote = nil
         pendingApproval = nil
         streamingText = ""
         streamingReasoning = ""
         liveTools = []
         runId = nil
+        lastSeq = nil
+        stopRequested = false
         messages.append(HermesMessage(role: "user", content: text,
                                       timestamp: Date().timeIntervalSince1970))
         isRunning = true
-        statusLine = "Enviando..."
+        statusLine = "Enviando…"
+        let idempotencyKey = UUID().uuidString
         streamTask = Task { [weak self] in
             guard let self else { return }
-            await self.runStream(message: text)
+            await self.startRun(text: text, idempotencyKey: idempotencyKey)
         }
     }
 
-    private func runStream(message: String) async {
-        defer {
+    private func startRun(text: String, idempotencyKey: String) async {
+        do {
+            let accepted = try await store.startRun(sessionId: session.id, input: text,
+                                                     model: currentModel, provider: currentProvider,
+                                                     idempotencyKey: idempotencyKey)
+            runId = accepted.runId
+            lastSeq = nil
+            store.saveActiveRun(sessionId: session.id, runId: accepted.runId, lastSeq: nil)
+            statusLine = "Executando…"
+            await followRun(accepted.runId)
+        } catch {
+            if Task.isCancelled {
+                finishTurn(reload: false)
+                return
+            }
+            errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
             isRunning = false
             statusLine = nil
-        }
-        do {
-            guard let url = HermesEndpoint.url(base: store.baseURL,
-                                               path: HermesEndpoint.sessionPath(session.id, suffix: "/chat/stream")) else {
-                errorText = "Configuração ausente"
-                return
-            }
-            let payload = try JSONEncoder().encode(ChatBody(message: message, model: currentModel, provider: currentProvider))
-            var req = store.makeRequest(url: url, method: "POST", body: payload, accept: "text/event-stream")
-            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-
-            let (bytes, response) = try await store.streamSession.bytes(for: req)
-            guard let http = response as? HTTPURLResponse else {
-                errorText = "Resposta inválida do servidor"
-                return
-            }
-            guard http.statusCode == 200 else {
-                var buf = Data()
-                for try await byte in bytes {
-                    buf.append(byte)
-                    if buf.count >= 4096 { break }
-                }
-                errorText = store.friendlyError(status: http.statusCode, data: buf)
-                return
-            }
-
-            var lineBytes: [UInt8] = []
-            var parser = SSEParser()
-            for try await byte in bytes {
-                if Task.isCancelled { break }
-                if byte == 0x0A {
-                    var l = lineBytes
-                    if l.last == 0x0D { l.removeLast() }
-                    lineBytes.removeAll(keepingCapacity: true)
-                    let line = String(decoding: l, as: UTF8.self)
-                    if let ev = parser.consume(line: line) {
-                        handle(ev)
-                    }
-                } else {
-                    lineBytes.append(byte)
-                }
-            }
-            finishTurn()
-        } catch is CancellationError {
-            finishTurn()
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            finishTurn()
-        } catch {
-            if RetryPolicy.isTransient(error) {
-                noticeText = "Conexão caiu durante a execução. Atualizando a conversa…"
-                Task { [weak self] in await self?.reloadMessages() }
-            } else {
-                errorText = "Falha de rede: \(error.localizedDescription)"
-            }
+            connectionNote = nil
         }
     }
 
-    // MARK: - Event handling
+    // MARK: - Follow run (com reconexão)
 
-    private func handle(_ ev: SSEEvent) {
-        switch ev.event {
-        case "message.started":
-            if let p = SSEPayloadDecoder.decode(EventMessage.self, from: ev), let r = p.runId {
-                runId = r
+    private func followRun(_ runId: String) async {
+        var failures = 0
+        while !Task.isCancelled {
+            if stopRequested {
+                _ = try? await store.rawRequest(method: "POST", path: "/v1/runs/\(runId)/stop")
+                stopRequested = false
             }
-            statusLine = "Pensando…"
+            if failures > 0 {
+                connectionNote = "Sem conexão — reconectando…"
+            }
+            do {
+                let finished = try await streamEvents(runId: runId)
+                if finished { return }
+                if await checkTerminal(runId: runId) { return }
+                failures += 1
+            } catch {
+                if Task.isCancelled { return }
+                if let storeError = error as? HermesStoreError,
+                   case .http(let code, _) = storeError, code == 404 {
+                    if await checkTerminal(runId: runId) { return }
+                    noticeText = "O servidor não tem mais os eventos deste run."
+                    finishTurn(reload: true)
+                    return
+                }
+                failures += 1
+            }
+            if Task.isCancelled { return }
+            let wait = min(10.0, pow(2.0, Double(min(failures, 4))))
+            connectionNote = "Sem conexão — reconectando em \(Int(wait))s…"
+            statusLine = "Reconectando…"
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+        }
+    }
 
-        case "assistant.delta":
-            if let p = SSEPayloadDecoder.decode(EventDelta.self, from: ev), let d = p.delta {
+    /// Lê o SSE do run. Devolve true se tratou um evento terminal.
+    private func streamEvents(runId: String) async throws -> Bool {
+        guard let url = HermesEndpoint.url(base: store.baseURL, path: "/v1/runs/\(runId)/events") else {
+            throw HermesStoreError.badURL
+        }
+        var req = store.makeRequest(url: url, accept: "text/event-stream", timeout: 600)
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        if let seq = lastSeq {
+            req.setValue("\(seq)", forHTTPHeaderField: "Last-Event-ID")
+        }
+        let (bytes, response) = try await store.streamSession.bytes(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw HermesStoreError.network("Resposta inválida do servidor")
+        }
+        guard http.statusCode == 200 else {
+            var buf = Data()
+            for try await byte in bytes {
+                buf.append(byte)
+                if buf.count >= 4096 { break }
+            }
+            throw HermesStoreError.http(http.statusCode,
+                                        store.friendlyError(status: http.statusCode, data: buf))
+        }
+        connectionNote = nil
+        var lineBytes: [UInt8] = []
+        var parser = SSEParser()
+        var terminal = false
+        for try await byte in bytes {
+            if Task.isCancelled { break }
+            if byte == 0x0A {
+                var l = lineBytes
+                if l.last == 0x0D { l.removeLast() }
+                lineBytes.removeAll(keepingCapacity: true)
+                let line = String(decoding: l, as: UTF8.self)
+                if let ev = parser.consume(line: line) {
+                    if handleRunEvent(ev) {
+                        terminal = true
+                        break
+                    }
+                }
+            } else {
+                lineBytes.append(byte)
+            }
+        }
+        return terminal
+    }
+
+    /// Trata um frame SSE do run. Devolve true se for terminal.
+    private func handleRunEvent(_ ev: SSEEvent) -> Bool {
+        guard let env = SSEPayloadDecoder.decode(RunEnvelope.self, from: ev),
+              let name = env.event else { return false }
+        if let seq = env.seq {
+            if seq > (lastSeq ?? -1) {
+                lastSeq = seq
+                if let rid = runId {
+                    store.updateActiveRunSeq(sessionId: session.id, runId: rid, seq: seq)
+                }
+            }
+        }
+        switch name {
+        case "message.delta":
+            if let p = SSEPayloadDecoder.decode(RunDeltaEvent.self, from: ev), let d = p.delta {
                 streamingText += d
             }
 
-        case "assistant.commentary":
-            if let p = SSEPayloadDecoder.decode(EventDelta.self, from: ev),
+        case "message.interim":
+            if let p = SSEPayloadDecoder.decode(RunTextEvent.self, from: ev),
                let t = p.text, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 liveTools.append(LiveTool(name: "nota", preview: t, state: .done))
             }
 
-        case "tool.progress":
-            if let p = SSEPayloadDecoder.decode(EventTool.self, from: ev) {
-                if p.toolName == "_thinking" {
-                    if let d = p.delta, !d.isEmpty { streamingReasoning = d }
-                    statusLine = "Pensando…"
-                } else if let name = p.toolName {
-                    statusLine = "\(name)…"
-                }
+        case "reasoning.available":
+            if let p = SSEPayloadDecoder.decode(RunTextEvent.self, from: ev),
+               let t = p.text, !t.isEmpty {
+                streamingReasoning = t
             }
 
         case "tool.started":
-            if let p = SSEPayloadDecoder.decode(EventTool.self, from: ev), let name = p.toolName {
-                liveTools.append(LiveTool(name: name, preview: p.preview ?? "", state: .running))
-                statusLine = "\(name)…"
+            if let p = SSEPayloadDecoder.decode(RunToolEvent.self, from: ev), let tool = p.tool {
+                liveTools.append(LiveTool(name: tool, preview: p.preview ?? "", state: .running))
+                statusLine = "\(tool)…"
             }
 
-        case "tool.completed", "tool.failed":
-            if let p = SSEPayloadDecoder.decode(EventTool.self, from: ev) {
-                let state: LiveTool.State = ev.event == "tool.failed" ? .failed : .done
-                if let idx = liveTools.lastIndex(where: { $0.state == .running && (p.toolName == nil || $0.name == p.toolName) }) {
+        case "tool.completed":
+            if let p = SSEPayloadDecoder.decode(RunToolEvent.self, from: ev) {
+                let failed = (p.error ?? false) == true
+                let state: LiveTool.State = failed ? .failed : .done
+                if let idx = liveTools.lastIndex(where: { $0.state == .running && (p.tool == nil || $0.name == p.tool) }) {
                     liveTools[idx].state = state
+                    if let preview = p.preview, !preview.isEmpty {
+                        liveTools[idx].preview = preview
+                    }
                 } else {
-                    liveTools.append(LiveTool(name: p.toolName ?? "ferramenta",
+                    liveTools.append(LiveTool(name: p.tool ?? "ferramenta",
                                               preview: p.preview ?? "", state: state))
                 }
-                statusLine = "Pensando…"
+                statusLine = "Executando…"
             }
 
         case "approval.request":
-            if let p = SSEPayloadDecoder.decode(EventApproval.self, from: ev) {
+            if let p = SSEPayloadDecoder.decode(RunApprovalEvent.self, from: ev) {
                 if let r = p.runId { runId = r }
                 let choices = (p.choices?.isEmpty == false) ? (p.choices ?? []) : ["once", "session", "deny"]
                 pendingApproval = PendingApproval(
@@ -222,55 +290,105 @@ final class ChatModel: ObservableObject {
                 statusLine = "Aguardando aprovação"
             }
 
-        case "assistant.completed":
-            if let p = SSEPayloadDecoder.decode(EventCompleted.self, from: ev) {
-                if let c = p.content, !c.isEmpty { streamingText = c }
+        case "approval.responded", "run.steered", "subagent.start", "subagent.complete":
+            break
+
+        case "replay.truncated":
+            noticeText = "Alguns eventos antigos saíram do buffer do servidor; vou usar o resultado final."
+
+        case "run.completed":
+            if let p = SSEPayloadDecoder.decode(RunTerminalEvent.self, from: ev) {
+                if let out = p.output, !out.isEmpty { streamingText = out }
                 if let rt = p.runtime {
                     if let m = rt.model, !m.isEmpty {
                         currentModel = m
                         if let pr = rt.provider { currentProvider = pr }
                     }
                 }
-                if p.partial == true && p.completed == false {
-                    noticeText = "Resposta parcial"
-                }
+                if p.partial == true { noticeText = "Resposta parcial" }
             }
-
-        case "run.completed":
-            finishTurn()
-
-        case "run.cancelled":
-            noticeText = "Execução interrompida"
-            finishTurn()
+            finishTurn(reload: true)
+            return true
 
         case "run.failed":
-            if let p = SSEPayloadDecoder.decode(EventCompleted.self, from: ev) {
-                errorText = p.error ?? p.failure ?? p.reason ?? "A execução falhou"
+            if let p = SSEPayloadDecoder.decode(RunTerminalEvent.self, from: ev) {
+                errorText = p.error ?? p.reason ?? p.failure ?? "A execução falhou"
             } else {
                 errorText = "A execução falhou"
             }
-            finishTurn()
+            finishTurn(reload: true)
+            return true
 
-        case "error":
-            if let p = SSEPayloadDecoder.decode(EventError.self, from: ev) {
-                errorText = p.message ?? "Erro no servidor"
-            }
-
-        case "done":
-            finishTurn()
+        case "run.cancelled", "run.interrupted":
+            noticeText = "Execução interrompida"
+            finishTurn(reload: true)
+            return true
 
         default:
             break
         }
+        return false
     }
 
-    private func finishTurn() {
-        guard isRunning else { return }
+    /// Consulta GET /v1/runs/{id}; se terminal, aplica e encerra. true = terminou.
+    private func checkTerminal(runId: String) async -> Bool {
+        do {
+            let st = try await store.runStatus(runId)
+            let status = st.status ?? ""
+            if ["completed", "failed", "cancelled", "interrupted"].contains(status) {
+                if let out = st.output, !out.isEmpty { streamingText = out }
+                if status == "failed" { errorText = st.error ?? "A execução falhou" }
+                if status == "cancelled" || status == "interrupted" { noticeText = "Execução interrompida" }
+                finishTurn(reload: true)
+                return true
+            }
+            return false
+        } catch let storeError as HermesStoreError {
+            if case .http(let code, _) = storeError, code == 404 {
+                store.clearActiveRun(sessionId: session.id, runId: runId)
+                noticeText = "Este run não existe mais no servidor."
+                finishTurn(reload: true)
+                return true
+            }
+            return false
+        } catch {
+            return false
+        }
+    }
+
+    /// Retoma um run ativo salvo em disco (app voltou do background ou foi reaberto).
+    func resumeIfNeeded() {
+        guard !isRunning else { return }
+        guard let active = store.activeRun(for: session.id) else { return }
+        isRunning = true
+        errorText = nil
+        connectionNote = nil
+        pendingApproval = nil
+        streamingText = ""
+        streamingReasoning = ""
+        liveTools = []
+        runId = active.runId
+        lastSeq = active.lastSeq
+        stopRequested = false
+        statusLine = "Retomando execução…"
+        streamTask = Task { [weak self] in
+            guard let self else { return }
+            if await self.checkTerminal(runId: active.runId) { return }
+            await self.followRun(active.runId)
+        }
+    }
+
+    private func finishTurn(reload: Bool) {
+        guard isRunning || runId != nil || store.activeRun(for: session.id) != nil else { return }
         isRunning = false
         statusLine = nil
         pendingApproval = nil
+        connectionNote = nil
+        stopRequested = false
+        let activeId = runId
         runId = nil
-        // Mostra o texto final na hora e sincroniza o transcrito real (com ferramentas) em seguida.
+        lastSeq = nil
+        store.clearActiveRun(sessionId: session.id, runId: activeId)
         let finalText = streamingText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !finalText.isEmpty {
             messages.append(HermesMessage(role: "assistant", content: streamingText,
@@ -280,7 +398,9 @@ final class ChatModel: ObservableObject {
         streamingText = ""
         streamingReasoning = ""
         liveTools = []
-        Task { [weak self] in await self?.reloadMessages() }
+        if reload {
+            Task { [weak self] in await self?.reloadMessages() }
+        }
     }
 
     // MARK: - Controls
@@ -309,15 +429,17 @@ final class ChatModel: ObservableObject {
 
     func stop() {
         guard isRunning else { return }
-        let targetRun = runId
+        let targetRun = runId ?? store.activeRun(for: session.id)?.runId
         statusLine = "Interrompendo…"
-        Task { [weak self] in
-            guard let self else { return }
-            if let targetRun, !targetRun.isEmpty {
+        if let targetRun, !targetRun.isEmpty {
+            stopRequested = true
+            Task { [weak self] in
+                guard let self else { return }
                 _ = try? await self.store.rawRequest(method: "POST", path: "/v1/runs/\(targetRun)/stop")
-            } else {
-                self.streamTask?.cancel()
             }
+        } else {
+            streamTask?.cancel()
+            finishTurn(reload: false)
         }
     }
 

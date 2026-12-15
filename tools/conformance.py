@@ -51,19 +51,21 @@ class Client:
         self.base = base.rstrip("/")
         self.key = key
 
-    def request(self, method, path, body=None, stream=False, timeout=300):
+    def request(self, method, path, body=None, stream=False, timeout=300, headers=None):
         data = json.dumps(body).encode() if body is not None else None
-        headers = {"Authorization": f"Bearer {self.key}"}
+        h = {"Authorization": f"Bearer {self.key}"}
         if data is not None:
-            headers["Content-Type"] = "application/json"
+            h["Content-Type"] = "application/json"
         if stream:
-            headers["Accept"] = "text/event-stream"
-        req = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
+            h["Accept"] = "text/event-stream"
+        if headers:
+            h.update(headers)
+        req = urllib.request.Request(self.base + path, data=data, headers=h, method=method)
         return urllib.request.urlopen(req, timeout=timeout)
 
-    def json(self, method, path, body=None, timeout=60):
+    def json(self, method, path, body=None, timeout=60, headers=None):
         try:
-            resp = self.request(method, path, body, timeout=timeout)
+            resp = self.request(method, path, body, timeout=timeout, headers=headers)
             raw = resp.read()
             return resp.status, json.loads(raw) if raw[:1] in (b"{", b"[") else None, raw
         except urllib.error.HTTPError as exc:
@@ -150,6 +152,42 @@ def check_message_row(row, where):
                     problems.append("function.arguments nao e string")
     check(not problems, f"message row ({where}) campos do Codable", ", ".join(problems))
 
+
+
+
+def read_frames(resp, limit=None, timeout_s=90):
+    """Le frames SSE (id, event, payload) ate limit ou EOF e fecha a conexao."""
+    frames = []
+    ev_id, ev_name, data_lines = None, None, []
+    t0 = time.time()
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        if line.startswith("id:"):
+            try:
+                ev_id = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+        elif line.startswith("event:"):
+            ev_name = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            data_lines.append(line.split(":", 1)[1].strip())
+        elif line == "":
+            if data_lines:
+                try:
+                    obj = json.loads("\n".join(data_lines))
+                except Exception:
+                    obj = None
+                frames.append((ev_id, ev_name, obj))
+                if limit and len(frames) >= limit:
+                    break
+            ev_id, ev_name, data_lines = None, None, []
+        if time.time() - t0 > timeout_s:
+            break
+    try:
+        resp.close()
+    except Exception:
+        pass
+    return frames
 
 def parse_stream(resp):
     events = []
@@ -394,6 +432,57 @@ def main():
             terminal = [n for n in names2 if n in ("run.cancelled", "run.completed", "run.failed")]
             check(len(terminal) > 0, "stream termina com evento run.* terminal apos stop", f"{names2}")
             check("done" in names2, "stream de stop emite done", f"{names2}")
+
+        # 15b. runs duraveis (/v1/runs): sobrevivem a queda do cliente e tem replay
+        st, acc, _ = c.json("POST", "/v1/runs", {"input": "Responda apenas: RUN-OK", "session_id": sid})
+        check(st == 202 and isinstance(acc, dict) and is_str(acc.get("run_id")),
+              "POST /v1/runs devolve 202 com run_id", f"status={st} body={acc}")
+        if st == 202 and isinstance(acc, dict) and is_str(acc.get("run_id")):
+            rrid = acc["run_id"]
+            resp1 = c.request("GET", f"/v1/runs/{rrid}/events", stream=True, timeout=60)
+            f1 = read_frames(resp1, limit=1)
+            first_obj = f1[0][2] if f1 else None
+            check(len(f1) == 1 and isinstance(first_obj, dict) and is_int(first_obj.get("seq"))
+                  and is_str(first_obj.get("event")),
+                  "GET /v1/runs/{id}/events emite frames SSE com seq", f"f1={f1[:1]}")
+            last_seq = first_obj.get("seq") if isinstance(first_obj, dict) else None
+            time.sleep(1.0)
+            hdr = {"Last-Event-ID": str(last_seq)} if last_seq is not None else None
+            resp2 = c.request("GET", f"/v1/runs/{rrid}/events", stream=True, timeout=120, headers=hdr)
+            f2 = read_frames(resp2, timeout_s=120)
+            payloads = [o for _, _, o in f2 if isinstance(o, dict)]
+            seqs = [o.get("seq") for o in payloads if is_int(o.get("seq"))]
+            check(bool(seqs) and last_seq is not None and min(seqs) > last_seq,
+                  "reconexao com Last-Event-ID so recebe seq > last_seq",
+                  f"last={last_seq} primeiros={seqs[:6]}")
+            names2 = [o.get("event") for o in payloads]
+            check("run.completed" in names2, "replay + ao vivo chega em run.completed", f"eventos={names2[-6:]}")
+            comp = [o for o in payloads if o.get("event") == "run.completed"]
+            check(bool(comp) and is_str(comp[-1].get("output")) and comp[-1]["output"].strip() != "",
+                  "run.completed traz output nao vazio", f"output={comp[-1].get('output') if comp else None!r}")
+            st, run, _ = c.json("GET", f"/v1/runs/{rrid}")
+            check(st == 200 and isinstance(run, dict) and run.get("status") == "completed" and is_str(run.get("output")),
+                  "GET /v1/runs/{id} status completed com output",
+                  f"status={st} {({k: run.get(k) for k in ('status', 'output')} if isinstance(run, dict) else run)}")
+            st, msgs2, _ = c.json("GET", f"/api/sessions/{sid}/messages")
+            texts = [m.get("content") or "" for m in (msgs2 or {}).get("data", [])]
+            check(any("RUN-OK" in t for t in texts), "run grava user+assistant na sessao", f"n={len(texts)}")
+            idem = {"Idempotency-Key": "ios-conformance-idem-1"}
+            st, i1, _ = c.json("POST", "/v1/runs", {"input": "Responda apenas: IDEM", "session_id": sid}, headers=idem)
+            st2, i2, _ = c.json("POST", "/v1/runs", {"input": "Responda apenas: IDEM", "session_id": sid}, headers=idem)
+            check(st == 202 and st2 == 202 and isinstance(i1, dict) and isinstance(i2, dict)
+                  and i1.get("run_id") == i2.get("run_id") and i2.get("replayed") is True,
+                  "Idempotency-Key devolve o mesmo run (replayed=true)", f"{i1} / {i2}")
+            if isinstance(i2, dict) and is_str(i2.get("run_id")):
+                rr = None
+                for _ in range(90):
+                    time.sleep(1)
+                    _, rr, _ = c.json("GET", f"/v1/runs/{i2['run_id']}")
+                    if isinstance(rr, dict) and rr.get("status") in ("completed", "failed", "cancelled", "interrupted"):
+                        break
+                check(isinstance(rr, dict) and rr.get("status") == "completed",
+                      "run com idempotencia concluiu antes de apagar a sessao",
+                      f"{rr.get('status') if isinstance(rr, dict) else rr}")
 
         # 16. fork
         st, forked, _ = c.json("POST", f"/api/sessions/{sid}/fork", {})

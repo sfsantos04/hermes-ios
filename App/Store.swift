@@ -19,13 +19,20 @@ struct SessionEnvelope: Decodable {
     let session: HermesSession
 }
 
+struct ActiveRunRecord: Codable {
+    let sessionId: String
+    let runId: String
+    var lastSeq: Int?
+    var updatedAt: Double
+}
+
 @MainActor
 final class HermesStore: ObservableObject {
     static let shared = HermesStore()
 
     @Published var baseURL: String
     @Published var configured: Bool
-    @Published var sessions: [HermesSession] = []
+    @Published var sessions: [HermesSession]
     @Published var isLoading = false
     @Published var loadingMore = false
     @Published var hasMore = false
@@ -36,6 +43,7 @@ final class HermesStore: ObservableObject {
     private(set) var apiKey: String
     private var offset = 0
     private let pageSize = 50
+    private var activeRuns: [String: ActiveRunRecord]
     let streamSession: URLSession
 
     private init() {
@@ -44,12 +52,82 @@ final class HermesStore: ObservableObject {
         showCron = defaults.bool(forKey: "hermes.showCron")
         apiKey = Keychain.load() ?? ""
         configured = HermesEndpoint.normalizedBase(baseURL) != nil && !apiKey.isEmpty
+        _sessions = Published(initialValue: Self.readCache([HermesSession].self, file: "sessions.json") ?? [])
+        activeRuns = Self.readCache([String: ActiveRunRecord].self, file: "active_runs.json") ?? [:]
 
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 600
         config.timeoutIntervalForResource = 3600
         config.waitsForConnectivity = true
         streamSession = URLSession(configuration: config)
+    }
+
+    // MARK: - Local cache (offline) e runs ativos
+
+    private static var supportDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return base.appendingPathComponent("HermesCache", isDirectory: true)
+    }
+
+    private static func cacheFile(_ name: String) -> URL {
+        supportDir.appendingPathComponent(name)
+    }
+
+    private static func readCache<T: Decodable>(_ type: T.Type, file name: String) -> T? {
+        guard let data = try? Data(contentsOf: cacheFile(name)) else { return nil }
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return try? d.decode(type, from: data)
+    }
+
+    private static func writeCache<T: Encodable>(_ value: T, file name: String) {
+        let dir = supportDir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let data = try? JSONEncoder().encode(value) else { return }
+        try? data.write(to: cacheFile(name), options: .atomic)
+    }
+
+    private static func safeFile(_ raw: String) -> String {
+        raw.map { ch -> String in
+            if ch.isLetter || ch.isNumber || ch == "_" || ch == "-" { return String(ch) }
+            return "_"
+        }.joined()
+    }
+
+    func cachedMessages(sessionId: String) -> [HermesMessage] {
+        Self.readCache([HermesMessage].self, file: "messages-\(Self.safeFile(sessionId)).json") ?? []
+    }
+
+    private func saveMessagesCache(sessionId: String, _ messages: [HermesMessage]) {
+        let trimmed = Array(messages.suffix(800))
+        Self.writeCache(trimmed, file: "messages-\(Self.safeFile(sessionId)).json")
+    }
+
+    func activeRun(for sessionId: String) -> ActiveRunRecord? {
+        activeRuns[sessionId]
+    }
+
+    func saveActiveRun(sessionId: String, runId: String, lastSeq: Int?) {
+        activeRuns[sessionId] = ActiveRunRecord(sessionId: sessionId, runId: runId,
+                                                lastSeq: lastSeq,
+                                                updatedAt: Date().timeIntervalSince1970)
+        Self.writeCache(activeRuns, file: "active_runs.json")
+    }
+
+    func updateActiveRunSeq(sessionId: String, runId: String, seq: Int) {
+        guard !runId.isEmpty, var record = activeRuns[sessionId], record.runId == runId else { return }
+        if let current = record.lastSeq, current >= seq { return }
+        record.lastSeq = seq
+        record.updatedAt = Date().timeIntervalSince1970
+        activeRuns[sessionId] = record
+        Self.writeCache(activeRuns, file: "active_runs.json")
+    }
+
+    func clearActiveRun(sessionId: String, runId: String? = nil) {
+        if let runId, activeRuns[sessionId]?.runId != runId { return }
+        activeRuns.removeValue(forKey: sessionId)
+        Self.writeCache(activeRuns, file: "active_runs.json")
     }
 
     // MARK: - Requests
@@ -317,8 +395,11 @@ final class HermesStore: ObservableObject {
                 offset = start + page.data.count
             }
             hasMore = page.hasMore ?? (page.data.count >= pageSize)
+            errorText = nil
+            Self.writeCache(sessions, file: "sessions.json")
         } catch {
-            errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
+            let msg = (error as? HermesStoreError)?.message ?? error.localizedDescription
+            errorText = sessions.isEmpty ? msg : "Sem conexão — mostrando a lista salva. (\(msg))"
         }
     }
 
@@ -334,6 +415,7 @@ final class HermesStore: ObservableObject {
             sessions.append(contentsOf: page.data.filter { !seen.contains($0.id) })
             offset = start + page.data.count
             hasMore = page.hasMore ?? (page.data.count >= pageSize)
+            Self.writeCache(sessions, file: "sessions.json")
         } catch {
             errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
         }
@@ -405,7 +487,53 @@ final class HermesStore: ObservableObject {
             if returned < limit { break }
             pageOffset += returned
         }
-        return SessionFilter.mergeMessages([], into: collected)
+        let merged = SessionFilter.mergeMessages([], into: collected)
+        saveMessagesCache(sessionId: sessionId, merged)
+        return merged
+    }
+
+    // MARK: - Durable runs (/v1/runs)
+
+    /// Cria um run duravel ligado a sessao. Repete com a mesma Idempotency-Key
+    /// em falha transitoria, entao um POST que chegou mas perdeu a resposta nao duplica.
+    func startRun(sessionId: String, input: String, model: String?, provider: String?,
+                  idempotencyKey: String) async throws -> RunAccepted {
+        guard let url = HermesEndpoint.url(base: baseURL, path: "/v1/runs") else {
+            throw HermesStoreError.badURL
+        }
+        let payload = try JSONEncoder().encode(
+            RunCreateBody(input: input, sessionId: sessionId, model: model, provider: provider))
+        let attempts = RetryPolicy.delaysSeconds.count + 1
+        var lastError: Error = HermesStoreError.network("falha de rede")
+        for attempt in 0..<attempts {
+            do {
+                var req = makeRequest(url: url, method: "POST", body: payload)
+                req.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
+                let (data, resp) = try await streamSession.data(for: req)
+                guard let http = resp as? HTTPURLResponse else {
+                    throw HermesStoreError.network("Resposta inválida do servidor")
+                }
+                guard (200..<300).contains(http.statusCode) else {
+                    throw HermesStoreError.http(http.statusCode,
+                                                friendlyError(status: http.statusCode, data: data))
+                }
+                do {
+                    return try decoder().decode(RunAccepted.self, from: data)
+                } catch {
+                    throw HermesStoreError.network("Decodificação falhou: \(Self.describe(error))")
+                }
+            } catch {
+                lastError = error
+                if !isTransient(error) || attempt == attempts - 1 { throw error }
+                let wait = RetryPolicy.delaysSeconds[attempt]
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+        }
+        throw lastError
+    }
+
+    func runStatus(_ runId: String) async throws -> RunStatus {
+        try await getJSON(RunStatus.self, path: "/v1/runs/\(runId)")
     }
 
     // MARK: - Models

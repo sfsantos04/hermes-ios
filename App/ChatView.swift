@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor
 struct ChatView: View {
     @EnvironmentObject var store: HermesStore
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model: ChatModel
     @State private var draft = ""
     @State private var showModelPicker = false
@@ -91,6 +92,9 @@ struct ChatView: View {
             if let notice = model.noticeText {
                 banner(notice, color: Theme.muted)
             }
+            if let conn = model.connectionNote {
+                banner(conn, color: Theme.accent)
+            }
             if let err = model.errorText {
                 banner(err, color: Theme.danger)
             }
@@ -119,6 +123,11 @@ struct ChatView: View {
         }
         .task {
             await model.load()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                model.resumeIfNeeded()
+            }
         }
     }
 

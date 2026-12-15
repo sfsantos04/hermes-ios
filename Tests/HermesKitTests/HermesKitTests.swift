@@ -322,4 +322,65 @@ final class HermesKitTests: XCTestCase {
         XCTAssertFalse(RetryPolicy.isTransient(URLError(.badURL)))
         XCTAssertEqual(RetryPolicy.delaysSeconds.count, 2)
     }
+
+    func testRunModelsDecodeAndEncode() throws {
+        let accepted = try decoder().decode(RunAccepted.self,
+            from: Data("{\"run_id\":\"run_abc\",\"status\":\"started\",\"replayed\":false}".utf8))
+        XCTAssertEqual(accepted.runId, "run_abc")
+        XCTAssertEqual(accepted.replayed, false)
+
+        let body = String(decoding: try JSONEncoder().encode(
+            RunCreateBody(input: "oi", sessionId: "s1", model: "m", provider: "p")), as: UTF8.self)
+        XCTAssertTrue(body.contains("\"input\":\"oi\""))
+        XCTAssertTrue(body.contains("\"session_id\":\"s1\""))
+        XCTAssertTrue(body.contains("\"model\":\"m\""))
+        XCTAssertTrue(body.contains("\"provider\":\"p\""))
+
+        let env = SSEPayloadDecoder.decode(RunEnvelope.self, from: SSEEvent(event: "message",
+            data: "{\"event\":\"message.delta\",\"run_id\":\"run_abc\",\"timestamp\":1797349250.0,\"delta\":\"oi\",\"seq\":3}"))
+        XCTAssertEqual(env?.event, "message.delta")
+        XCTAssertEqual(env?.seq, 3)
+
+        let tool = SSEPayloadDecoder.decode(RunToolEvent.self, from: SSEEvent(event: "message",
+            data: "{\"event\":\"tool.completed\",\"run_id\":\"r\",\"tool\":\"terminal\",\"duration\":0.42,\"error\":false,\"preview\":\"ok\",\"seq\":4}"))
+        XCTAssertEqual(tool?.tool, "terminal")
+        XCTAssertEqual(tool?.error, false)
+        XCTAssertEqual(tool?.duration ?? 0, 0.42, accuracy: 0.001)
+
+        let approval = SSEPayloadDecoder.decode(RunApprovalEvent.self, from: SSEEvent(event: "message",
+            data: "{\"event\":\"approval.request\",\"run_id\":\"r\",\"command\":\"rm -rf /tmp/x\",\"choices\":[\"once\",\"deny\"],\"seq\":5}"))
+        XCTAssertEqual(approval?.runId, "r")
+        XCTAssertEqual(approval?.command, "rm -rf /tmp/x")
+        XCTAssertEqual(approval?.choices, ["once", "deny"])
+
+        let term = SSEPayloadDecoder.decode(RunTerminalEvent.self, from: SSEEvent(event: "message",
+            data: "{\"event\":\"run.completed\",\"run_id\":\"r\",\"completed\":true,\"partial\":false,\"interrupted\":false,\"output\":\"[A] OK\",\"runtime\":{\"provider\":\"deepseek\",\"model\":\"deepseek-flash\"},\"seq\":6}"))
+        XCTAssertEqual(term?.output, "[A] OK")
+        XCTAssertEqual(term?.runtime?.model, "deepseek-flash")
+
+        let status = try decoder().decode(RunStatus.self, from: Data(
+            "{\"object\":\"hermes.run\",\"run_id\":\"r\",\"status\":\"completed\",\"session_id\":\"s1\",\"completed\":true,\"partial\":false,\"interrupted\":false,\"output\":\"[A] OK\",\"runtime\":{\"provider\":\"deepseek\",\"model\":\"deepseek-flash\"}}".utf8))
+        XCTAssertEqual(status.status, "completed")
+        XCTAssertEqual(status.output, "[A] OK")
+        XCTAssertEqual(status.sessionId, "s1")
+    }
+
+    func testSessionAndMessageRoundTripThroughCacheEncoder() throws {
+        let session = makeSession(id: "a", title: "Conversa", preview: "p", pinned: true, lastActive: 300)
+        let data = try JSONEncoder().encode(session)
+        let back = try decoder().decode(HermesSession.self, from: data)
+        XCTAssertEqual(back.id, "a")
+        XCTAssertEqual(back.title, "Conversa")
+        XCTAssertEqual(back.pinned, true)
+        XCTAssertEqual(back.lastActive ?? 0, 300, accuracy: 0.001)
+
+        let msg = try decoder().decode(HermesMessage.self, from: Data(
+            "{\"id\":7,\"session_id\":\"a\",\"role\":\"tool\",\"content\":\"saida\",\"tool_name\":\"terminal\",\"tool_call_id\":\"c1\"}".utf8))
+        let mdata = try JSONEncoder().encode(msg)
+        let mback = try decoder().decode(HermesMessage.self, from: mdata)
+        XCTAssertEqual(mback.id, 7)
+        XCTAssertEqual(mback.content, "saida")
+        XCTAssertEqual(mback.toolName, "terminal")
+        XCTAssertEqual(mback.toolCallId, "c1")
+    }
 }

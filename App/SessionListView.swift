@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor
 struct SessionListView: View {
     @EnvironmentObject var store: HermesStore
+    @Environment(\.scenePhase) private var scenePhase
     @State private var path: [HermesSession] = []
     @State private var query = ""
     @State private var showSettings = false
@@ -118,6 +119,11 @@ struct SessionListView: View {
             }
             .onChange(of: path.count) { _ in
                 if path.isEmpty {
+                    Task { await store.loadSessions(reset: true) }
+                }
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active && path.isEmpty {
                     Task { await store.loadSessions(reset: true) }
                 }
             }
