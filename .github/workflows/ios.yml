@@ -1,0 +1,128 @@
+name: ios
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  core:
+    name: nucleo HermesKit (swift test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: swift build e swift test
+        shell: bash
+        run: |
+          set -o pipefail
+          swift --version
+          swift build 2>&1 | tee build.log
+          swift test 2>&1 | tee test.log
+
+      - name: relata a falha numa issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          {
+            echo '```'
+            echo "--- swift build ---"
+            tail -c 15000 build.log 2>/dev/null || echo "sem build.log"
+            echo
+            echo "--- swift test ---"
+            tail -c 15000 test.log 2>/dev/null || echo "sem test.log"
+            echo '```'
+          } > corpo.md
+          gh issue create --repo "${{ github.repository }}" \
+            --title "CI: nucleo nao compilou (run ${{ github.run_number }})" \
+            --body-file corpo.md || true
+
+  ipa:
+    name: IPA sem assinatura
+    needs: core
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          sw_vers
+
+      - name: xcodegen
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          ls -la Hermes.xcodeproj
+
+      - name: versao do Info.plist gerado
+        id: version
+        run: |
+          V=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)
+          B=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Info.plist)
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "build=$B" >> "$GITHUB_OUTPUT"
+          echo "v$V ($B)"
+
+      - name: compila sem assinatura
+        run: |
+          set -o pipefail
+          xcodebuild -project Hermes.xcodeproj -scheme Hermes \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tee build.log | tail -80
+
+      - name: empacota e verifica o ipa
+        run: |
+          set -e
+          APP=build/Build/Products/Release-iphoneos/Hermes.app
+          test -d "$APP"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qry "../Hermes-${{ steps.version.outputs.version }}-unsigned.ipa" Payload && cd ..
+          IPA="Hermes-${{ steps.version.outputs.version }}-unsigned.ipa"
+          ls -lh "$IPA"
+          shasum -a 256 "$IPA" | tee "$IPA.sha256"
+          echo "--- conteudo do ipa ---"
+          unzip -l "$IPA"
+          rm -rf check && mkdir check && cd check && unzip -q "../$IPA"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" Payload/Hermes.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Payload/Hermes.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" Payload/Hermes.app/Info.plist
+          test -s Payload/Hermes.app/Assets.car
+          file Payload/Hermes.app/Hermes
+
+      - name: publica o ipa
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          IPA="Hermes-${{ steps.version.outputs.version }}-unsigned.ipa"
+          gh release create "ipa-${{ github.run_number }}" \
+            "$IPA" "$IPA.sha256" \
+            --title "Hermes iOS ${{ steps.version.outputs.version }} (build ${{ github.run_number }})" \
+            --notes "IPA sem assinatura. Instale com Sideloadly, SideStore ou ESign usando o seu Apple ID. Conecte ao gateway do Hermes (porta 8642) com a chave API_SERVER_KEY."
+
+      - name: relata a falha numa issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo '```'
+            tail -c 30000 build.log 2>/dev/null || echo "sem build.log"
+            echo '```'
+          } > corpo.md
+          gh issue create --repo "${{ github.repository }}" \
+            --title "CI: o app nao compilou (run ${{ github.run_number }})" \
+            --body-file corpo.md || true

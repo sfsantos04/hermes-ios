@@ -1,0 +1,370 @@
+import Foundation
+import SwiftUI
+
+enum HermesStoreError: Error {
+    case badURL
+    case network(String)
+
+    var message: String {
+        switch self {
+        case .badURL: return "URL do servidor inválida"
+        case .network(let m): return m
+        }
+    }
+}
+
+struct SessionEnvelope: Decodable {
+    let session: HermesSession
+}
+
+@MainActor
+final class HermesStore: ObservableObject {
+    static let shared = HermesStore()
+
+    @Published var baseURL: String
+    @Published var configured: Bool
+    @Published var sessions: [HermesSession] = []
+    @Published var isLoading = false
+    @Published var loadingMore = false
+    @Published var hasMore = false
+    @Published var showCron: Bool
+    @Published var errorText: String?
+    @Published var modelOptions: ModelOptions?
+
+    private(set) var apiKey: String
+    private var offset = 0
+    private let pageSize = 50
+    let streamSession: URLSession
+
+    private init() {
+        let defaults = UserDefaults.standard
+        baseURL = defaults.string(forKey: "hermes.baseURL") ?? ""
+        showCron = defaults.bool(forKey: "hermes.showCron")
+        apiKey = Keychain.load() ?? ""
+        configured = HermesEndpoint.normalizedBase(baseURL) != nil && !apiKey.isEmpty
+
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 600
+        config.timeoutIntervalForResource = 3600
+        config.waitsForConnectivity = true
+        streamSession = URLSession(configuration: config)
+    }
+
+    // MARK: - Requests
+
+    func makeRequest(url: URL, method: String = "GET", body: Data? = nil,
+                     accept: String = "application/json", key: String? = nil) -> URLRequest {
+        var r = URLRequest(url: url)
+        r.httpMethod = method
+        r.setValue("Bearer \(key ?? apiKey)", forHTTPHeaderField: "Authorization")
+        r.setValue(accept, forHTTPHeaderField: "Accept")
+        if let body {
+            r.httpBody = body
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        r.timeoutInterval = 120
+        return r
+    }
+
+    nonisolated func friendlyError(status: Int, data: Data) -> String {
+        if let body = try? JSONDecoder().decode(APIErrorBody.self, from: data), !body.text.isEmpty {
+            if status == 401 { return "Chave de API inválida (401): \(body.text)" }
+            return "HTTP \(status): \(body.text)"
+        }
+        let raw = String(decoding: data.prefix(200), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if status == 401 { return "Chave de API inválida ou ausente (401)" }
+        return raw.isEmpty ? "HTTP \(status)" : "HTTP \(status): \(raw)"
+    }
+
+    nonisolated static func pathString(_ path: [CodingKey]) -> String {
+        let s = path.map { $0.intValue.map { "[\($0)]" } ?? $0.stringValue }.joined(separator: ".")
+        return s.isEmpty ? "raiz" : s
+    }
+
+    nonisolated static func describe(_ error: Error) -> String {
+        if let dec = error as? DecodingError {
+            switch dec {
+            case .typeMismatch(_, let ctx):
+                return "tipo errado em \(pathString(ctx.codingPath))"
+            case .keyNotFound(let key, let ctx):
+                return "campo ausente '\(key.stringValue)' em \(pathString(ctx.codingPath))"
+            case .valueNotFound(_, let ctx):
+                return "valor nulo em \(pathString(ctx.codingPath))"
+            case .dataCorrupted(let ctx):
+                return "JSON inválido em \(pathString(ctx.codingPath))"
+            @unknown default:
+                return "erro de decodificação"
+            }
+        }
+        return error.localizedDescription
+    }
+
+    private func decoder() -> JSONDecoder {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return d
+    }
+
+    func getJSON<T: Decodable>(_ type: T.Type, path: String, query: [(String, String)] = []) async throws -> T {
+        guard let url = HermesEndpoint.url(base: baseURL, path: path, query: query) else {
+            throw HermesStoreError.badURL
+        }
+        let (data, resp) = try await streamSession.data(for: makeRequest(url: url))
+        guard let http = resp as? HTTPURLResponse else {
+            throw HermesStoreError.network("Resposta inválida do servidor")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw HermesStoreError.network(friendlyError(status: http.statusCode, data: data))
+        }
+        do {
+            return try decoder().decode(type, from: data)
+        } catch {
+            throw HermesStoreError.network("Decodificação falhou: \(Self.describe(error))")
+        }
+    }
+
+    func postJSON<T: Decodable, B: Encodable>(_ type: T.Type, method: String = "POST",
+                                              path: String, body: B) async throws -> T {
+        guard let url = HermesEndpoint.url(base: baseURL, path: path) else {
+            throw HermesStoreError.badURL
+        }
+        let payload = try JSONEncoder().encode(body)
+        let (data, resp) = try await streamSession.data(for: makeRequest(url: url, method: method, body: payload))
+        guard let http = resp as? HTTPURLResponse else {
+            throw HermesStoreError.network("Resposta inválida do servidor")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw HermesStoreError.network(friendlyError(status: http.statusCode, data: data))
+        }
+        do {
+            return try decoder().decode(type, from: data)
+        } catch {
+            throw HermesStoreError.network("Decodificação falhou: \(Self.describe(error))")
+        }
+    }
+
+    @discardableResult
+    func rawRequest(method: String, path: String, body: Data? = nil) async throws -> Data {
+        guard let url = HermesEndpoint.url(base: baseURL, path: path) else {
+            throw HermesStoreError.badURL
+        }
+        let (data, resp) = try await streamSession.data(for: makeRequest(url: url, method: method, body: body))
+        guard let http = resp as? HTTPURLResponse else {
+            throw HermesStoreError.network("Resposta inválida do servidor")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw HermesStoreError.network(friendlyError(status: http.statusCode, data: data))
+        }
+        return data
+    }
+
+    // MARK: - Config
+
+    func testConnection(base rawBase: String, key: String) async -> Result<String, HermesStoreError> {
+        guard let base = HermesEndpoint.normalizedBase(rawBase), !key.isEmpty else {
+            return .failure(.network("Informe a URL e a chave da API"))
+        }
+        struct Health: Decodable {
+            let status: String?
+            let version: String?
+        }
+        do {
+            let healthURL = HermesEndpoint.url(base: base, path: "/health")!
+            let (hdata, hresp) = try await streamSession.data(for: makeRequest(url: healthURL, key: key))
+            let hcode = (hresp as? HTTPURLResponse)?.statusCode ?? 0
+            guard hcode == 200 else {
+                return .failure(.network(friendlyError(status: hcode, data: hdata)))
+            }
+            let health = try? JSONDecoder().decode(Health.self, from: hdata)
+
+            guard let sessionsURL = HermesEndpoint.url(base: base, path: "/api/sessions",
+                                                       query: [("limit", "1")]) else {
+                return .failure(.badURL)
+            }
+            let (sdata, sresp) = try await streamSession.data(for: makeRequest(url: sessionsURL, key: key))
+            let scode = (sresp as? HTTPURLResponse)?.statusCode ?? 0
+            guard scode == 200 else {
+                return .failure(.network(friendlyError(status: scode, data: sdata)))
+            }
+            _ = try? decoder().decode(SessionsPage.self, from: sdata)
+
+            let version = health?.version ?? "?"
+            return .success("Hermes \(version) conectado")
+        } catch {
+            return .failure(.network("Sem resposta: \(error.localizedDescription)"))
+        }
+    }
+
+    @discardableResult
+    func saveConfig(base rawBase: String, key: String) -> Bool {
+        guard let base = HermesEndpoint.normalizedBase(rawBase), !key.isEmpty else { return false }
+        baseURL = base
+        apiKey = key
+        configured = true
+        UserDefaults.standard.set(base, forKey: "hermes.baseURL")
+        return Keychain.save(key)
+    }
+
+    func setShowCron(_ value: Bool) {
+        showCron = value
+        UserDefaults.standard.set(value, forKey: "hermes.showCron")
+    }
+
+    func updateBaseURL(_ raw: String) -> Bool {
+        guard let base = HermesEndpoint.normalizedBase(raw) else { return false }
+        baseURL = base
+        UserDefaults.standard.set(base, forKey: "hermes.baseURL")
+        return true
+    }
+
+    func testCurrentConnection(base rawBase: String) async -> Result<String, HermesStoreError> {
+        await testConnection(base: rawBase, key: apiKey)
+    }
+
+    func disconnect() {
+        Keychain.delete()
+        apiKey = ""
+        baseURL = ""
+        configured = false
+        sessions = []
+        modelOptions = nil
+        UserDefaults.standard.removeObject(forKey: "hermes.baseURL")
+    }
+
+    // MARK: - Sessions
+
+    func loadSessions(reset: Bool) async {
+        guard configured, !isLoading else { return }
+        isLoading = true
+        if reset { errorText = nil }
+        defer { isLoading = false }
+        let start = reset ? 0 : offset
+        do {
+            let page: SessionsPage = try await getJSON(SessionsPage.self, path: "/api/sessions",
+                                                       query: [("limit", "\(pageSize)"), ("offset", "\(start)")])
+            if reset {
+                sessions = page.data
+                offset = page.data.count
+            } else {
+                let seen = Set(sessions.map { $0.id })
+                sessions.append(contentsOf: page.data.filter { !seen.contains($0.id) })
+                offset = start + page.data.count
+            }
+            hasMore = page.hasMore ?? (page.data.count >= pageSize)
+        } catch {
+            errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
+        }
+    }
+
+    func loadMoreSessions() async {
+        guard hasMore, !isLoading, !loadingMore else { return }
+        loadingMore = true
+        defer { loadingMore = false }
+        let start = offset
+        do {
+            let page: SessionsPage = try await getJSON(SessionsPage.self, path: "/api/sessions",
+                                                       query: [("limit", "\(pageSize)"), ("offset", "\(start)")])
+            let seen = Set(sessions.map { $0.id })
+            sessions.append(contentsOf: page.data.filter { !seen.contains($0.id) })
+            offset = start + page.data.count
+            hasMore = page.hasMore ?? (page.data.count >= pageSize)
+        } catch {
+            errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
+        }
+    }
+
+    func createSession() async -> HermesSession? {
+        do {
+            let env: SessionEnvelope = try await postJSON(SessionEnvelope.self, path: "/api/sessions",
+                                                          body: SessionCreateBody())
+            sessions.insert(env.session, at: 0)
+            return env.session
+        } catch {
+            errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
+            return nil
+        }
+    }
+
+    func deleteSession(_ session: HermesSession) async {
+        do {
+            _ = try await rawRequest(method: "DELETE", path: HermesEndpoint.sessionPath(session.id))
+            sessions.removeAll { $0.id == session.id }
+        } catch {
+            errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
+        }
+    }
+
+    func renameSession(_ session: HermesSession, title: String) async {
+        do {
+            let env: SessionEnvelope = try await postJSON(SessionEnvelope.self, method: "PATCH",
+                                                          path: HermesEndpoint.sessionPath(session.id),
+                                                          body: SessionPatchBody(title: title))
+            if let i = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[i] = env.session
+            }
+        } catch {
+            errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
+        }
+    }
+
+    func togglePin(_ session: HermesSession) async {
+        do {
+            let env: SessionEnvelope = try await postJSON(SessionEnvelope.self, method: "PATCH",
+                                                          path: HermesEndpoint.sessionPath(session.id),
+                                                          body: SessionPatchBody(pinned: !(session.pinned ?? false)))
+            if let i = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[i] = env.session
+            }
+        } catch {
+            errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
+        }
+    }
+
+    // MARK: - Messages
+
+    func fetchMessages(sessionId: String) async throws -> [HermesMessage] {
+        var collected: [HermesMessage] = []
+        var pageOffset = 0
+        let limit = 500
+        let maxMessages = 3000
+        while pageOffset < maxMessages {
+            let page: MessagesPage = try await getJSON(
+                MessagesPage.self,
+                path: HermesEndpoint.sessionPath(sessionId, suffix: "/messages"),
+                query: [("limit", "\(limit)"), ("offset", "\(pageOffset)"), ("order", "latest")])
+            let chunk = page.data
+            if chunk.isEmpty { break }
+            collected.insert(contentsOf: chunk, at: 0)
+            let returned = page.pagination?.returned ?? chunk.count
+            if returned < limit { break }
+            pageOffset += returned
+        }
+        return SessionFilter.mergeMessages([], into: collected)
+    }
+
+    // MARK: - Models
+
+    func loadModelOptions() async {
+        do {
+            modelOptions = try await getJSON(ModelOptions.self, path: "/api/model/options")
+        } catch {
+            // Silencioso: o seletor simplesmente mostra o modelo da sessão.
+        }
+    }
+
+    func lockModel(sessionId: String, provider: String, model: String) async -> RuntimeInfo? {
+        struct LockResponse: Decodable {
+            let runtime: RuntimeInfo?
+        }
+        do {
+            let resp: LockResponse = try await postJSON(LockResponse.self,
+                                                        path: HermesEndpoint.sessionPath(sessionId, suffix: "/model"),
+                                                        body: ModelLockBody(provider: provider, model: model))
+            return resp.runtime
+        } catch {
+            errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
+            return nil
+        }
+    }
+}

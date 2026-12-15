@@ -1,0 +1,11 @@
+.build/
+build/
+DerivedData/
+*.ipa
+*.sha256
+.DS_Store
+xcuserdata/
+check/
+out/
+__pycache__/
+*.pyc

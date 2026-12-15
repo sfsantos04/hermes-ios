@@ -1,0 +1,86 @@
+# Hermes iOS
+
+Cliente **nativo SwiftUI** para o seu Hermes Agent. Fala direto com o gateway API
+(porta `8642`) — o mesmo backend que o Hermes WebUI usa
+(`HERMES_WEBUI_CHAT_BACKEND=gateway`) — então as conversas que você vê no
+navegador estão na mesma lista aqui.
+
+## O que o app faz
+
+- **Sessões** — lista com título, prévia, nº de mensagens, modelo, custo estimado,
+  tempo relativo; busca local; fixar/desafixar; renomear; apagar; carregar mais;
+  puxar para atualizar; opção de mostrar/ocultar sessões de cron.
+- **Chat com streaming SSE** — `POST /api/sessions/{id}/chat/stream`, com
+  `run.started`, `message.started`, `assistant.delta`, `tool.progress`,
+  `tool.started/completed/failed`, `assistant.commentary`, `assistant.completed`,
+  `run.completed/cancelled/failed`, `error`, `done`.
+- **Worklog de ferramentas** — chamadas e resultados agrupados em cartão
+  expansível (argumentos e saída formatados, truncados).
+- **Raciocínio** — `reasoning` / `tool.progress _thinking` em bloco recolhível.
+- **Aprovações** — `approval.request` vira cartão com o comando e botões
+  `Aprovar / Nesta sessão / Sempre / Negar` → `POST /v1/runs/{run_id}/approval`.
+- **Parar execução** — botão de parada → `POST /v1/runs/{run_id}/stop`.
+- **Modelo por sessão** — `GET /api/model/options` e lock via
+  `POST /api/sessions/{id}/model`; o modelo corrente aparece no rodapé.
+- **Markdown** — parágrafos inline (negrito, código) e blocos de código com
+  copiar; monospace para código inline.
+- **Conexão** — URL + chave `API_SERVER_KEY`; a chave fica no **Keychain** (sobrevive
+  a reinstalação do IPA), a URL em `UserDefaults`; tela de teste de conexão.
+
+## Comparação com o que já existe
+
+| | Hermes Conduit (App Store) | Hermes WebUI (navegador) | Este app |
+|---|---|---|---|
+| Backend | dashboard `9119` | gateway `8642` | gateway `8642` |
+| Mesmas sessões do WebUI | depende do dashboard | sim | **sim** (mesmo store) |
+| Streaming com eventos de ferramenta | sim | sim | sim |
+| Aprovação de comando | via plugin notifier | sim | sim (SSE + `/v1/runs/{id}/approval`) |
+| Parar execução | — | sim | sim (`/v1/runs/{id}/stop`) |
+| Código aberto e build reproduzível | sim (repo grande) | sim | sim (SPM + XcodeGen) |
+| Instalação | App Store | navegador | IPA sem assinatura (Sideloadly/SideStore/ESign) |
+
+O eixo em que este app ganha: **fala o mesmo protocolo do WebUI** (gateway API),
+incluindo worklog de ferramentas, aprovações e parada, com núcleo Swift testado
+em Linux e contrato verificado contra o servidor real.
+
+## Estrutura
+
+```
+App/                 SwiftUI (telas, store, cliente SSE)
+Sources/HermesKit/   núcleo portável: modelos Codable, parser SSE, markdown, filtro, endpoints, formatos
+Tests/HermesKitTests/ testes do núcleo (rodam em ubuntu-latest com swift test)
+tools/conformance.py teste de contrato contra o gateway real
+tools/check_swift.py checador de delimitadores Swift (sem compilador)
+scripts/make_app_icon.py gera o Assets.xcassets e o preview de 120 px
+project.yml          projeto XcodeGen
+.github/workflows/ios.yml  core (swift test) + IPA sem assinatura + release
+```
+
+## Como conectar no app
+
+1. Suba o gateway API do Hermes com `API_SERVER_KEY` definido no `.env`.
+2. Deixe a porta `8642` alcançável pelo iPhone (por exemplo pelo IP do Tailscale;
+   a imagem oficial publica `127.0.0.1:8642`, então use o sidecar `hermes-api-edge`
+   ou um bind no IP do Tailscale).
+3. No app, preencha a URL (`http://<host>:8642`) e a chave, toque em **Conectar**.
+
+## Verificação
+
+- `python3 tools/check_swift.py` — balanceamento de `App/`, `Sources/`, `Tests/`.
+- `python3 tools/conformance.py` — 34 checagens contra o gateway real
+  (health, auth 401, capabilities, models, model options, sessões, criar/patchear/
+  apagar, lock de modelo, SSE completo, paginação `order=latest`, fork, stop).
+  Resultado medido: **34 PASS, 0 FAIL**.
+- CI: job `core` roda `swift build && swift test` no `ubuntu-latest`;
+  job `ipa` compila no `macos-15` com XcodeGen + `xcodebuild` sem assinatura e
+  publica o IPA + sha256 como release.
+
+### O que ainda não foi executado
+
+- Compilação Swift deste repo no host local (sem Swift instalado; roda no CI).
+- Build do app e geração do IPA (acontece no job macOS do Actions).
+- Instalação e teste no aparelho.
+
+## Licença
+
+MIT.
