@@ -1,17 +1,26 @@
 import SwiftUI
+import PhotosUI
 
+@MainActor
 struct ComposerView: View {
     @Binding var text: String
+    @Binding var attachments: [PendingAttachment]
     let isRunning: Bool
     let modelLabel: String
     let statusLine: String?
     let onSend: () -> Void
+    let onSteer: () -> Void
     let onStop: () -> Void
     let onPickModel: () -> Void
 
-    private var canSend: Bool {
+    @State private var pickedItems: [PhotosPickerItem] = []
+    @State private var loadingAttachments = false
+
+    private var textReady: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+
+    private var canSend: Bool { textReady || !attachments.isEmpty }
 
     var body: some View {
         VStack(spacing: 6) {
@@ -37,7 +46,49 @@ struct ComposerView: View {
                         .lineLimit(1)
                 }
             }
+            if !attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(attachments) { att in
+                            ZStack(alignment: .topTrailing) {
+                                Image(uiImage: att.preview)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 52, height: 52)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                Button {
+                                    attachments.removeAll { $0.id == att.id }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 16))
+                                        .foregroundColor(Theme.text)
+                                        .background(Circle().fill(Theme.bg))
+                                }
+                                .buttonStyle(.plain)
+                                .offset(x: 5, y: -5)
+                            }
+                        }
+                        if loadingAttachments {
+                            ProgressView()
+                                .tint(Theme.accent)
+                                .frame(width: 52, height: 52)
+                        }
+                    }
+                    .padding(.top, 6)
+                    .padding(.horizontal, 2)
+                }
+            }
             HStack(alignment: .bottom, spacing: 8) {
+                PhotosPicker(selection: $pickedItems, maxSelectionCount: 4, matching: .images) {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.system(size: 17))
+                        .foregroundColor(Theme.accent)
+                        .frame(width: 38, height: 38)
+                        .background(Theme.panel)
+                        .clipShape(Circle())
+                }
+                .disabled(isRunning)
+                .opacity(isRunning ? 0.4 : 1)
                 TextField("Mensagem", text: $text, axis: .vertical)
                     .lineLimit(1...6)
                     .font(.system(size: 15))
@@ -51,6 +102,17 @@ struct ComposerView: View {
                             .stroke(Theme.border, lineWidth: 1)
                     )
                 if isRunning {
+                    if textReady && attachments.isEmpty {
+                        Button(action: onSteer) {
+                            Image(systemName: "paperplane.fill")
+                                .font(.system(size: 14))
+                                .foregroundColor(Theme.bg)
+                                .frame(width: 38, height: 38)
+                                .background(Theme.accent)
+                                .clipShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                     Button(action: onStop) {
                         Image(systemName: "stop.fill")
                             .font(.system(size: 14))
@@ -82,6 +144,20 @@ struct ComposerView: View {
             Rectangle()
                 .fill(Theme.border)
                 .frame(height: 1)
+        }
+        .onChange(of: pickedItems) { items in
+            guard !items.isEmpty else { return }
+            loadingAttachments = true
+            Task {
+                for (i, item) in items.enumerated() {
+                    if let data = try? await item.loadTransferable(type: Data.self),
+                       let att = AttachmentEncoder.make(from: data, name: "foto-\(i + 1).jpg") {
+                        attachments.append(att)
+                    }
+                }
+                pickedItems = []
+                loadingAttachments = false
+            }
         }
     }
 }

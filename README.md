@@ -84,6 +84,27 @@ Resiliência para segundo plano, offline e oscilação:
   sozinha quando o servidor responde; o botão de parar cancela.
 - **Diagnóstico** — Ajustes mede `health` e `sessions` em ms na hora.
 
+## Estrutura (1.6.0)
+
+- **Conexões por perfil** — lista de conexões persistentes (rótulo, URL raiz, perfil,
+  chave no Keychain). A lista de conversas tem um menu no topo para trocar de
+  perfil; Ajustes adiciona/edita/remove conexões com teste (health + sessions)
+  antes de salvar. Cache de sessões, mensagens, runs e histórico é separado por
+  conexão. Migra automática da URL/chave únicas das versões anteriores.
+- **Anexos (imagens)** — PhotosPicker no compositor; a imagem é redimensionada
+  (lado maior 1600 px, JPEG 0.75) e enviada em `input` multi-part
+  (`role: user`, `content: [text, image_url(data:image/jpeg;base64,...)]`), o
+  formato que `/v1/runs` aceita (validado ao vivo; o gateway grava o turno como
+  texto + [screenshot]).
+- **Interações** — enquanto o run executa, o botão de enviar vira "steer"
+  (`POST /v1/runs/{id}/steer`), além do stop e dos cartões de aprovação.
+- **Execuções** — botão na barra do chat abre a tela "Execuções": execução atual,
+  ferramentas ao vivo, linha do tempo de eventos (envio, ferramenta, aprovação,
+  steer, fim) e histórico de runs da conversa persistido por conexão.
+- **Modelo** — o app envia `model` + `provider` do `/api/model/options` da conexão
+  ativa (ex.: deepseek-flash / deepseek), nunca o modelo com prefixo de provider;
+  o seletor por sessão faz POST /api/sessions/{id}/model.
+
 ## Perfis (multiplex) e carregamento rápido
 
 - **Perfil** — em Ajustes, campo "Perfil" (ex.: `deekseek`; vazio = padrão) e

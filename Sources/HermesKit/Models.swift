@@ -323,8 +323,36 @@ public struct ApprovalBody: Encodable {
 
 // MARK: - Durable runs (/v1/runs)
 
+public struct RunInputPart: Encodable {
+    public let type: String
+    public let text: String?
+    public let imageURL: String?
+
+    enum CodingKeys: String, CodingKey { case type, text, imageURL }
+    private enum ImageKeys: String, CodingKey { case url }
+
+    public static func makeText(_ value: String) -> RunInputPart {
+        RunInputPart(type: "text", text: value, imageURL: nil)
+    }
+
+    public static func makeImage(dataURL: String) -> RunInputPart {
+        RunInputPart(type: "image_url", text: nil, imageURL: dataURL)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(type, forKey: .type)
+        if let text { try c.encode(text, forKey: .text) }
+        if let imageURL {
+            var img = c.nestedContainer(keyedBy: ImageKeys.self, forKey: .imageURL)
+            try img.encode(imageURL, forKey: .url)
+        }
+    }
+}
+
 public struct RunCreateBody: Encodable {
-    public let input: String
+    public let inputText: String
+    public let parts: [RunInputPart]?
     public let sessionId: String?
     public let model: String?
     public let provider: String?
@@ -334,12 +362,42 @@ public struct RunCreateBody: Encodable {
         case sessionId = "session_id"
         case model, provider
     }
+    private enum MessageKeys: String, CodingKey { case role, content }
 
     public init(input: String, sessionId: String?, model: String? = nil, provider: String? = nil) {
-        self.input = input
+        self.inputText = input
+        self.parts = nil
         self.sessionId = sessionId
         self.model = model
         self.provider = provider
+    }
+
+    /// Multi-part input (texto + imagens data URL) aceito por /v1/runs.
+    public init(text: String, images: [String], sessionId: String?, model: String? = nil,
+                provider: String? = nil) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var list: [RunInputPart] = [.makeText(trimmed.isEmpty ? "Analise a imagem anexada." : trimmed)]
+        list.append(contentsOf: images.map { RunInputPart.makeImage(dataURL: $0) })
+        self.inputText = text
+        self.parts = list
+        self.sessionId = sessionId
+        self.model = model
+        self.provider = provider
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if let parts, !parts.isEmpty {
+            var arr = c.nestedUnkeyedContainer(forKey: .input)
+            var msg = arr.nestedContainer(keyedBy: MessageKeys.self)
+            try msg.encode("user", forKey: .role)
+            try msg.encode(parts, forKey: .content)
+        } else {
+            try c.encode(inputText, forKey: .input)
+        }
+        try c.encodeIfPresent(sessionId, forKey: .sessionId)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(provider, forKey: .provider)
     }
 }
 

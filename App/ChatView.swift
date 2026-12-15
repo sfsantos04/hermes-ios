@@ -7,6 +7,7 @@ struct ChatView: View {
     @StateObject private var model: ChatModel
     @State private var draft = ""
     @State private var showModelPicker = false
+    @State private var showActivity = false
 
     init(session: HermesSession) {
         _model = StateObject(wrappedValue: ChatModel(session: session, store: HermesStore.shared))
@@ -124,10 +125,12 @@ struct ChatView: View {
                 }
             }
             ComposerView(text: $draft,
+                         attachments: $model.pendingAttachments,
                          isRunning: model.isRunning,
                          modelLabel: model.modelLabel,
                          statusLine: model.statusLine,
                          onSend: { sendDraft() },
+                         onSteer: { steerDraft() },
                          onStop: { model.stop() },
                          onPickModel: { showModelPicker = true })
         }
@@ -135,6 +138,18 @@ struct ChatView: View {
         .navigationTitle(model.session.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(Theme.bg, for: .navigationBar)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    showActivity = true
+                } label: {
+                    Image(systemName: "list.bullet.rectangle")
+                }
+            }
+        }
+        .sheet(isPresented: $showActivity) {
+            ActivityView(model: model)
+        }
         .sheet(isPresented: $showModelPicker) {
             ModelPickerView(currentModel: model.currentModel) { provider, name in
                 Task { await model.chooseModel(provider: provider, model: name) }
@@ -153,8 +168,18 @@ struct ChatView: View {
 
     private func sendDraft() {
         let text = draft
+        let attachments = model.pendingAttachments
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
         draft = ""
-        model.send(text)
+        model.pendingAttachments = []
+        model.send(text, attachments: attachments)
+    }
+
+    private func steerDraft() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        draft = ""
+        model.steer(text)
     }
 
     private func banner(_ text: String, color: Color) -> some View {

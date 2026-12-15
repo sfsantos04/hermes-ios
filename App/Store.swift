@@ -33,14 +33,36 @@ struct ActiveRunRecord: Codable {
     var updatedAt: Double
 }
 
+struct HermesConnection: Codable, Identifiable, Hashable {
+    var id: UUID
+    var label: String
+    var baseURL: String
+    var profile: String
+    var keyAccount: String
+
+    var displayBase: String {
+        let p = profile.trimmingCharacters(in: .whitespacesAndNewlines)
+        return p.isEmpty ? baseURL : baseURL + "/p/" + p
+    }
+}
+
+struct RunHistoryEntry: Codable, Identifiable, Hashable {
+    var id: String { runId }
+    let runId: String
+    let sessionId: String
+    let startedAt: Double
+    var status: String
+    let model: String?
+}
+
 @MainActor
 final class HermesStore: ObservableObject {
     static let shared = HermesStore()
 
-    @Published var baseURL: String
-    @Published var profileName: String
-    @Published var configured: Bool
+    @Published var connections: [HermesConnection]
+    @Published var activeConnectionID: UUID?
     @Published var sessions: [HermesSession]
+    @Published var runHistory: [RunHistoryEntry]
     @Published var isLoading = false
     @Published var loadingMore = false
     @Published var hasMore = false
@@ -50,8 +72,6 @@ final class HermesStore: ObservableObject {
     /// Incrementa a cada mudanca de rede utilizavel (Wi-Fi <-> celular, volta do aviao).
     @Published var networkGeneration = 0
 
-    private(set) var apiKey: String
-    private(set) var profileKey: String
     private var offset = 0
     private let pageSize = 50
     private var activeRuns: [String: ActiveRunRecord]
@@ -61,20 +81,31 @@ final class HermesStore: ObservableObject {
 
     private init() {
         let defaults = UserDefaults.standard
-        let storedBase = defaults.string(forKey: "hermes.baseURL") ?? ""
         let storedCron = defaults.bool(forKey: "hermes.showCron")
-        let storedKey = Keychain.load() ?? ""
-        let storedProfile = defaults.string(forKey: "hermes.profile") ?? ""
-        let storedProfileKey = Keychain.load(account: "profile-key") ?? ""
-        let storedRuns = Self.readCache([String: ActiveRunRecord].self, file: "active_runs.json") ?? [:]
-        baseURL = storedBase
+        var conns = Self.loadStoredConnections()
+        if conns.isEmpty {
+            // Migra a configuracao antiga (URL unica + perfil) para o formato de conexoes.
+            let legacyBase = defaults.string(forKey: "hermes.baseURL") ?? ""
+            let legacyProfile = defaults.string(forKey: "hermes.profile") ?? ""
+            if let base = HermesEndpoint.normalizedBase(legacyBase) {
+                let account = legacyProfile.isEmpty ? "api-key" : "profile-key"
+                conns = [HermesConnection(id: UUID(),
+                                          label: legacyProfile.isEmpty ? "Padrão" : legacyProfile,
+                                          baseURL: base, profile: legacyProfile, keyAccount: account)]
+                defaults.set(conns[0].id.uuidString, forKey: "hermes.activeConnection")
+                if let data = try? JSONEncoder().encode(conns) {
+                    defaults.set(data, forKey: "hermes.connections")
+                }
+            }
+        }
+        let storedActive = defaults.string(forKey: "hermes.activeConnection").flatMap { UUID(uuidString: $0) }
+        let active = conns.first(where: { $0.id == storedActive })?.id ?? conns.first?.id
+        connections = conns
+        activeConnectionID = active
         showCron = storedCron
-        apiKey = storedKey
-        profileName = storedProfile
-        profileKey = storedProfileKey
-        configured = HermesEndpoint.normalizedBase(storedBase) != nil && (!storedKey.isEmpty || !storedProfileKey.isEmpty)
-        _sessions = Published(initialValue: Self.readCache([HermesSession].self, file: "sessions.json") ?? [])
-        activeRuns = storedRuns
+        _sessions = Published(initialValue: Self.readCache([HermesSession].self, file: Self.sessionsFile(active)) ?? [])
+        _runHistory = Published(initialValue: Self.readCache([RunHistoryEntry].self, file: Self.runsFile(active)) ?? [])
+        activeRuns = Self.readCache([String: ActiveRunRecord].self, file: Self.activeRunsFile(active)) ?? [:]
 
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 600
@@ -90,6 +121,144 @@ final class HermesStore: ObservableObject {
             }
         }
         pathMonitor.start(queue: monitorQueue)
+    }
+
+    // MARK: - Conexoes (perfis)
+
+    var activeConnection: HermesConnection? {
+        if let id = activeConnectionID, let c = connections.first(where: { $0.id == id }) { return c }
+        return connections.first
+    }
+
+    var baseURL: String { activeConnection?.baseURL ?? "" }
+    var profileName: String { activeConnection?.profile ?? "" }
+
+    private var keyCache: [UUID: String] = [:]
+
+    func key(for conn: HermesConnection) -> String {
+        if let cached = keyCache[conn.id] { return cached }
+        let value = Keychain.load(account: conn.keyAccount) ?? ""
+        keyCache[conn.id] = value
+        return value
+    }
+
+    /// Base efetiva: prefixo /p/<perfil> quando a conexao e de um perfil multiplexado.
+    var requestBase: String { activeConnection?.displayBase ?? "" }
+
+    /// Chave efetiva da conexao ativa (gateway ou chave do proprio perfil).
+    var requestKey: String {
+        guard let conn = activeConnection else { return "" }
+        return key(for: conn)
+    }
+
+    var configured: Bool {
+        guard let conn = activeConnection, HermesEndpoint.normalizedBase(conn.baseURL) != nil else { return false }
+        return !key(for: conn).isEmpty
+    }
+
+    private static func loadStoredConnections() -> [HermesConnection] {
+        guard let data = UserDefaults.standard.data(forKey: "hermes.connections"),
+              let list = try? JSONDecoder().decode([HermesConnection].self, from: data) else { return [] }
+        return list
+    }
+
+    private func persistConnections() {
+        let defaults = UserDefaults.standard
+        if let data = try? JSONEncoder().encode(connections) {
+            defaults.set(data, forKey: "hermes.connections")
+        }
+        if let id = activeConnectionID {
+            defaults.set(id.uuidString, forKey: "hermes.activeConnection")
+        } else {
+            defaults.removeObject(forKey: "hermes.activeConnection")
+        }
+    }
+
+    func setActiveConnection(_ id: UUID) {
+        guard id != activeConnectionID, connections.contains(where: { $0.id == id }) else { return }
+        activeConnectionID = id
+        persistConnections()
+        switchConnectionCaches()
+    }
+
+    private func switchConnectionCaches() {
+        sessions = Self.readCache([HermesSession].self, file: Self.sessionsFile(activeConnectionID)) ?? []
+        offset = sessions.count
+        hasMore = false
+        errorText = nil
+        modelOptions = nil
+        runHistory = Self.readCache([RunHistoryEntry].self, file: Self.runsFile(activeConnectionID)) ?? []
+        activeRuns = Self.readCache([String: ActiveRunRecord].self, file: Self.activeRunsFile(activeConnectionID)) ?? [:]
+    }
+
+    /// Valida (health + sessions) e salva uma conexao (perfil). Chave vazia mantem a atual.
+    @discardableResult
+    func saveConnection(id: UUID?, label: String, base: String, profile: String,
+                        key: String) async -> Result<HermesConnection, HermesStoreError> {
+        guard let normBase = HermesEndpoint.normalizedBase(base) else { return .failure(.badURL) }
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanProfile = profile.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        let connID = id ?? UUID()
+        let existing = connections.first(where: { $0.id == connID })
+        let effectiveKey = newKey.isEmpty ? (existing.map { key(for: $0) } ?? "") : newKey
+        guard !effectiveKey.isEmpty else {
+            return .failure(.network(cleanProfile.isEmpty ? "Informe a chave da API" : "Informe a chave do perfil \(cleanProfile)"))
+        }
+        let testBase = cleanProfile.isEmpty ? normBase : normBase + "/p/" + cleanProfile
+        let test = await testConnection(base: testBase, key: effectiveKey)
+        if case .failure(let error) = test { return .failure(error) }
+        let account = existing?.keyAccount ?? ("key-" + connID.uuidString)
+        guard Keychain.save(effectiveKey, account: account) else {
+            return .failure(.network("Não foi possível salvar a chave no Keychain"))
+        }
+        keyCache[connID] = effectiveKey
+        let conn = HermesConnection(
+            id: connID,
+            label: cleanLabel.isEmpty ? (cleanProfile.isEmpty ? "Padrão" : cleanProfile) : cleanLabel,
+            baseURL: normBase, profile: cleanProfile, keyAccount: account)
+        if let i = connections.firstIndex(where: { $0.id == connID }) {
+            connections[i] = conn
+        } else {
+            connections.append(conn)
+        }
+        if activeConnectionID == nil { activeConnectionID = connID }
+        persistConnections()
+        if activeConnectionID == connID { switchConnectionCaches() }
+        return .success(conn)
+    }
+
+    func deleteConnection(_ id: UUID) {
+        guard let idx = connections.firstIndex(where: { $0.id == id }) else { return }
+        let removed = connections.remove(at: idx)
+        Keychain.delete(account: removed.keyAccount)
+        keyCache[removed.id] = nil
+        if activeConnectionID == id { activeConnectionID = connections.first?.id }
+        persistConnections()
+        switchConnectionCaches()
+    }
+
+    // MARK: - Historico de execucoes (por conexao)
+
+    func recordRunStarted(runId: String, sessionId: String, model: String?) {
+        var list = runHistory
+        list.removeAll { $0.runId == runId }
+        list.insert(RunHistoryEntry(runId: runId, sessionId: sessionId,
+                                    startedAt: Date().timeIntervalSince1970,
+                                    status: "running", model: model), at: 0)
+        if list.count > 200 { list = Array(list.prefix(200)) }
+        runHistory = list
+        Self.writeCache(list, file: Self.runsFile(activeConnectionID))
+    }
+
+    func recordRunFinished(runId: String, status: String) {
+        guard let i = runHistory.firstIndex(where: { $0.runId == runId }) else { return }
+        runHistory[i].status = status
+        Self.writeCache(runHistory, file: Self.runsFile(activeConnectionID))
+    }
+
+    func runs(for sessionId: String) -> [RunHistoryEntry] {
+        runHistory.filter { $0.sessionId == sessionId }
     }
 
     // MARK: - Local cache (offline) e runs ativos
@@ -125,13 +294,29 @@ final class HermesStore: ObservableObject {
         }.joined()
     }
 
+    private static func sessionsFile(_ id: UUID?) -> String {
+        "sessions-\(id.map { safeFile($0.uuidString) } ?? "none").json"
+    }
+
+    private static func messagesFile(_ id: UUID?, _ sessionId: String) -> String {
+        "messages-\(id.map { safeFile($0.uuidString) } ?? "none")-\(safeFile(sessionId)).json"
+    }
+
+    private static func runsFile(_ id: UUID?) -> String {
+        "runs-\(id.map { safeFile($0.uuidString) } ?? "none").json"
+    }
+
+    private static func activeRunsFile(_ id: UUID?) -> String {
+        "active_runs-\(id.map { safeFile($0.uuidString) } ?? "none").json"
+    }
+
     func cachedMessages(sessionId: String) -> [HermesMessage] {
-        Self.readCache([HermesMessage].self, file: "messages-\(Self.safeFile(sessionId)).json") ?? []
+        Self.readCache([HermesMessage].self, file: Self.messagesFile(activeConnectionID, sessionId)) ?? []
     }
 
     private func saveMessagesCache(sessionId: String, _ messages: [HermesMessage]) {
         let trimmed = Array(messages.suffix(800))
-        Self.writeCache(trimmed, file: "messages-\(Self.safeFile(sessionId)).json")
+        Self.writeCache(trimmed, file: Self.messagesFile(activeConnectionID, sessionId))
     }
 
     func activeRun(for sessionId: String) -> ActiveRunRecord? {
@@ -142,7 +327,7 @@ final class HermesStore: ObservableObject {
         activeRuns[sessionId] = ActiveRunRecord(sessionId: sessionId, runId: runId,
                                                 lastSeq: lastSeq,
                                                 updatedAt: Date().timeIntervalSince1970)
-        Self.writeCache(activeRuns, file: "active_runs.json")
+        Self.writeCache(activeRuns, file: Self.activeRunsFile(activeConnectionID))
     }
 
     func updateActiveRunSeq(sessionId: String, runId: String, seq: Int) {
@@ -151,28 +336,16 @@ final class HermesStore: ObservableObject {
         record.lastSeq = seq
         record.updatedAt = Date().timeIntervalSince1970
         activeRuns[sessionId] = record
-        Self.writeCache(activeRuns, file: "active_runs.json")
+        Self.writeCache(activeRuns, file: Self.activeRunsFile(activeConnectionID))
     }
 
     func clearActiveRun(sessionId: String, runId: String? = nil) {
         if let runId, activeRuns[sessionId]?.runId != runId { return }
         activeRuns.removeValue(forKey: sessionId)
-        Self.writeCache(activeRuns, file: "active_runs.json")
+        Self.writeCache(activeRuns, file: Self.activeRunsFile(activeConnectionID))
     }
 
     // MARK: - Requests
-
-    /// Base efetiva: prefixo /p/<perfil> quando um perfil multiplexado esta selecionado.
-    var requestBase: String {
-        let p = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if p.isEmpty { return baseURL }
-        return baseURL + "/p/" + p
-    }
-
-    /// Chave efetiva: a do perfil quando definida, senao a do gateway.
-    var requestKey: String {
-        profileKey.isEmpty ? apiKey : profileKey
-    }
 
     func apiURL(path: String, query: [(String, String)] = []) -> URL? {
         HermesEndpoint.url(base: requestBase, path: path, query: query)
@@ -385,14 +558,29 @@ final class HermesStore: ObservableObject {
         }
     }
 
+    /// Usado pela tela de primeira configuracao: cria/atualiza a conexao padrao.
     @discardableResult
     func saveConfig(base rawBase: String, key: String) -> Bool {
-        guard let base = HermesEndpoint.normalizedBase(rawBase), !key.isEmpty else { return false }
-        baseURL = base
-        apiKey = key
-        configured = true
-        UserDefaults.standard.set(base, forKey: "hermes.baseURL")
-        return Keychain.save(key)
+        guard let base = HermesEndpoint.normalizedBase(rawBase) else { return false }
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let active = activeConnection, active.profile.isEmpty {
+            if !k.isEmpty {
+                guard Keychain.save(k, account: active.keyAccount) else { return false }
+                keyCache[active.id] = k
+                objectWillChange.send()
+            }
+            return !key(for: active).isEmpty
+        }
+        guard !k.isEmpty else { return false }
+        let id = UUID()
+        let account = "key-" + id.uuidString
+        guard Keychain.save(k, account: account) else { return false }
+        let conn = HermesConnection(id: id, label: "Padrão", baseURL: base, profile: "", keyAccount: account)
+        connections.append(conn)
+        activeConnectionID = id
+        keyCache[id] = k
+        persistConnections()
+        return true
     }
 
     func setShowCron(_ value: Bool) {
@@ -400,72 +588,20 @@ final class HermesStore: ObservableObject {
         UserDefaults.standard.set(value, forKey: "hermes.showCron")
     }
 
-    func updateBaseURL(_ raw: String) -> Bool {
-        guard let base = HermesEndpoint.normalizedBase(raw) else { return false }
-        baseURL = base
-        UserDefaults.standard.set(base, forKey: "hermes.baseURL")
-        return true
-    }
-
     func testCurrentConnection(base rawBase: String) async -> Result<String, HermesStoreError> {
         await testConnection(base: rawBase, key: requestKey)
     }
 
-    func currentApiKey() -> String { apiKey }
-    func currentProfileKey() -> String { profileKey }
-
-    /// Salva o perfil selecionado ("" = default) e, se vier, a chave do perfil no Keychain.
-    @discardableResult
-    func saveProfile(name: String, key: String) -> Bool {
-        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        profileName = clean
-        UserDefaults.standard.set(clean, forKey: "hermes.profile")
-        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean.isEmpty {
-            profileKey = ""
-            Keychain.delete(account: "profile-key")
-            return true
-        }
-        if !k.isEmpty {
-            guard Keychain.save(k, account: "profile-key") else { return false }
-            profileKey = k
-        }
-        return !profileKey.isEmpty
-    }
-
-    /// Salva a URL raiz e, se vier, a chave do gateway (string vazia mantem a atual).
-    @discardableResult
-    func saveBaseAndApiKey(base rawBase: String, key: String) -> Bool {
-        guard let base = HermesEndpoint.normalizedBase(rawBase) else { return false }
-        baseURL = base
-        UserDefaults.standard.set(base, forKey: "hermes.baseURL")
-        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !k.isEmpty {
-            guard Keychain.save(k) else { return false }
-            apiKey = k
-        }
-        configured = !apiKey.isEmpty || !profileKey.isEmpty
-        return true
-    }
-
     func disconnect() {
-        Keychain.delete()
-        Keychain.delete(account: "profile-key")
-        apiKey = ""
-        profileKey = ""
-        baseURL = ""
-        profileName = ""
-        configured = false
-        sessions = []
-        modelOptions = nil
-        UserDefaults.standard.removeObject(forKey: "hermes.baseURL")
-        UserDefaults.standard.removeObject(forKey: "hermes.profile")
+        if let id = activeConnectionID { deleteConnection(id) }
     }
 
     // MARK: - Sessions
 
     func loadSessions(reset: Bool) async {
         guard configured, !isLoading else { return }
+        let connID = activeConnectionID
+        let connFile = Self.sessionsFile(connID)
         isLoading = true
         if reset { errorText = nil }
         defer { isLoading = false }
@@ -473,6 +609,7 @@ final class HermesStore: ObservableObject {
         do {
             let page: SessionsPage = try await getJSON(SessionsPage.self, path: "/api/sessions",
                                                        query: [("limit", "\(pageSize)"), ("offset", "\(start)")])
+            guard connID == activeConnectionID else { return }
             if reset {
                 sessions = page.data
                 offset = page.data.count
@@ -483,7 +620,7 @@ final class HermesStore: ObservableObject {
             }
             hasMore = page.hasMore ?? (page.data.count >= pageSize)
             errorText = nil
-            Self.writeCache(sessions, file: "sessions.json")
+            Self.writeCache(sessions, file: connFile)
         } catch {
             let msg = (error as? HermesStoreError)?.message ?? error.localizedDescription
             errorText = sessions.isEmpty ? msg : "Sem conexão — mostrando a lista salva. (\(msg))"
@@ -495,14 +632,16 @@ final class HermesStore: ObservableObject {
         loadingMore = true
         defer { loadingMore = false }
         let start = offset
+        let connID = activeConnectionID
         do {
             let page: SessionsPage = try await getJSON(SessionsPage.self, path: "/api/sessions",
                                                        query: [("limit", "\(pageSize)"), ("offset", "\(start)")])
+            guard connID == activeConnectionID else { return }
             let seen = Set(sessions.map { $0.id })
             sessions.append(contentsOf: page.data.filter { !seen.contains($0.id) })
             offset = start + page.data.count
             hasMore = page.hasMore ?? (page.data.count >= pageSize)
-            Self.writeCache(sessions, file: "sessions.json")
+            Self.writeCache(sessions, file: Self.sessionsFile(connID))
         } catch {
             errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
         }
@@ -580,13 +719,15 @@ final class HermesStore: ObservableObject {
     /// Cria um run duravel ligado a sessao. UMA tentativa com timeout curto: quem
     /// repete e o ChatModel, sempre com a mesma Idempotency-Key (nao duplica) e sem
     /// deixar a tela esperando 2 minutos por um socket pendurado.
-    func startRun(sessionId: String, input: String, model: String?, provider: String?,
-                  idempotencyKey: String, timeout: TimeInterval = 12) async throws -> RunAccepted {
+    func startRun(sessionId: String, input: String, images: [String] = [], model: String?,
+                  provider: String?, idempotencyKey: String, timeout: TimeInterval = 12) async throws -> RunAccepted {
         guard let url = HermesEndpoint.url(base: requestBase, path: "/v1/runs") else {
             throw HermesStoreError.badURL
         }
-        let payload = try JSONEncoder().encode(
-            RunCreateBody(input: input, sessionId: sessionId, model: model, provider: provider))
+        let body = images.isEmpty
+            ? RunCreateBody(input: input, sessionId: sessionId, model: model, provider: provider)
+            : RunCreateBody(text: input, images: images, sessionId: sessionId, model: model, provider: provider)
+        let payload = try JSONEncoder().encode(body)
         var req = makeRequest(url: url, method: "POST", body: payload, timeout: timeout)
         req.setValue(idempotencyKey, forHTTPHeaderField: "Idempotency-Key")
         let (data, resp) = try await streamSession.data(for: req)
@@ -606,6 +747,16 @@ final class HermesStore: ObservableObject {
 
     func runStatus(_ runId: String) async throws -> RunStatus {
         try await getJSON(RunStatus.self, path: "/v1/runs/\(runId)")
+    }
+
+    /// Injeta instrucao num run em andamento (POST /v1/runs/{id}/steer).
+    func steerRun(runId: String, text: String) async throws -> Bool {
+        struct SteerBody: Encodable { let input: String }
+        struct SteerResponse: Decodable { let accepted: Bool? }
+        let resp: SteerResponse = try await postJSON(SteerResponse.self,
+                                                      path: "/v1/runs/\(runId)/steer",
+                                                      body: SteerBody(input: text))
+        return resp.accepted ?? true
     }
 
     // MARK: - Models

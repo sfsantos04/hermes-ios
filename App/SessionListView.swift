@@ -16,6 +16,12 @@ struct SessionListView: View {
         SessionFilter.apply(store.sessions, query: query, showCron: store.showCron)
     }
 
+    private var activeLabel: String {
+        guard let conn = store.activeConnection else { return "Padrão" }
+        let p = conn.profile.trimmingCharacters(in: .whitespacesAndNewlines)
+        return p.isEmpty ? conn.label : "\(conn.label) · \(p)"
+    }
+
     var body: some View {
         NavigationStack(path: $path) {
             ZStack {
@@ -94,6 +100,37 @@ struct SessionListView: View {
                 ChatView(session: session)
             }
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Menu {
+                        ForEach(store.connections) { conn in
+                            Button {
+                                store.setActiveConnection(conn.id)
+                            } label: {
+                                HStack {
+                                    Text(conn.profile.isEmpty ? conn.label : "\(conn.label) (/p/\(conn.profile))")
+                                    if conn.id == store.activeConnectionID {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                        if !store.connections.isEmpty { Divider() }
+                        Button {
+                            showSettings = true
+                        } label: {
+                            Label("Gerenciar conexões…", systemImage: "person.2.badge.gearshape")
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.2")
+                                .font(.system(size: 12))
+                            Text(activeLabel)
+                                .font(.system(size: 13, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(Theme.accent)
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         showSettings = true
@@ -114,8 +151,13 @@ struct SessionListView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView()
             }
-            .task {
+            .task(id: store.activeConnectionID) {
                 await store.loadSessions(reset: true)
+            }
+            .onChange(of: showSettings) { presented in
+                if !presented {
+                    Task { await store.loadSessions(reset: true) }
+                }
             }
             .onChange(of: path.count) { _ in
                 if path.isEmpty {

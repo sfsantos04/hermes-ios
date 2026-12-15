@@ -18,6 +18,13 @@ struct PendingApproval: Identifiable {
     let choices: [String]
 }
 
+struct RunEventLine: Identifiable {
+    let id = UUID()
+    let time: Date
+    let kind: String
+    let text: String
+}
+
 /// Conversa ligada a um run durável (/v1/runs).
 /// O turno roda no servidor; o app pode ir para segundo plano, ser suspenso ou ficar
 /// offline e depois retoma o mesmo run com Last-Event-ID (replay) ou consulta o status.
@@ -42,6 +49,9 @@ final class ChatModel: ObservableObject {
     @Published var currentProvider: String?
     @Published var hasOlderMessages = false
     @Published var loadingOlder = false
+    @Published var pendingAttachments: [PendingAttachment] = []
+    @Published var eventLog: [RunEventLine] = []
+    @Published var runs: [RunHistoryEntry] = []
 
     private var runId: String?
     private var olderOffset = 0
@@ -95,10 +105,13 @@ final class ChatModel: ObservableObject {
             }
         }
         loading = false
+        runs = store.runs(for: session.id)
         if store.modelOptions == nil {
             await store.loadModelOptions()
             if (currentModel ?? "").isEmpty {
                 currentModel = store.modelOptions?.model
+            }
+            if (currentProvider ?? "").isEmpty {
                 currentProvider = store.modelOptions?.provider
             }
         }
@@ -147,9 +160,9 @@ final class ChatModel: ObservableObject {
 
     // MARK: - Send
 
-    func send(_ rawText: String) {
+    func send(_ rawText: String, attachments: [PendingAttachment] = []) {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isRunning else { return }
+        guard !text.isEmpty || !attachments.isEmpty, !isRunning else { return }
         errorText = nil
         noticeText = nil
         connectionNote = nil
@@ -157,17 +170,56 @@ final class ChatModel: ObservableObject {
         streamingText = ""
         streamingReasoning = ""
         liveTools = []
+        eventLog = []
         runId = nil
         lastSeq = nil
         stopRequested = false
-        messages.append(HermesMessage(role: "user", content: text,
+        let displayText = text.isEmpty ? "Analise a imagem anexada." : text
+        let shown = attachments.isEmpty ? displayText
+            : displayText + " · [\(attachments.count) imagem(ns)]"
+        messages.append(HermesMessage(role: "user", content: shown,
                                       timestamp: Date().timeIntervalSince1970))
+        let images = attachments.map { $0.dataURL }
         isRunning = true
         statusLine = "Enviando…"
+        logEvent("envio", attachments.isEmpty ? displayText
+                  : "\(displayText) + \(attachments.count) imagem(ns)")
         let idempotencyKey = UUID().uuidString
         streamTask = Task { [weak self] in
             guard let self else { return }
-            await self.startRun(text: text, idempotencyKey: idempotencyKey)
+            await self.startRun(text: displayText, images: images, idempotencyKey: idempotencyKey)
+        }
+    }
+
+    private func logEvent(_ kind: String, _ text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        eventLog.append(RunEventLine(time: Date(), kind: kind, text: String(clean.prefix(500))))
+        if eventLog.count > 300 { eventLog.removeFirst(eventLog.count - 300) }
+    }
+
+    private func refreshRuns() {
+        runs = store.runs(for: session.id)
+    }
+
+    /// Instrução para o run em andamento (mesmo efeito de digitar durante a execução no CLI).
+    func steer(_ rawText: String) {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        guard let targetRun = runId ?? store.activeRun(for: session.id)?.runId, !targetRun.isEmpty else {
+            errorText = "Nenhuma execução ativa para receber a instrução."
+            return
+        }
+        noticeText = "Instrução enviada ao run…"
+        logEvent("steer", String(text.prefix(200)))
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let ok = try await self.store.steerRun(runId: targetRun, text: text)
+                if !ok { self.errorText = "O run não aceitou a instrução" }
+            } catch {
+                self.errorText = (error as? HermesStoreError)?.message ?? error.localizedDescription
+            }
         }
     }
 
@@ -179,17 +231,22 @@ final class ChatModel: ObservableObject {
     /// Envia o turno repetindo o MESMO POST (mesma Idempotency-Key) ate o servidor
     /// aceitar. Enquanto a conexao esta instavel, a tela nao trava nem mostra erro:
     /// fica "aguardando conexao para enviar" e dispara sozinha quando o servidor responder.
-    private func startRun(text: String, idempotencyKey: String) async {
+    private func startRun(text: String, images: [String], idempotencyKey: String) async {
         var attempt = 0
         while !Task.isCancelled {
             do {
-                let accepted = try await store.startRun(sessionId: session.id, input: text,
-                                                         model: currentModel, provider: currentProvider,
+                let modelForRun = (currentModel ?? "").isEmpty ? store.modelOptions?.model : currentModel
+                let providerForRun = (currentProvider ?? "").isEmpty ? store.modelOptions?.provider : currentProvider
+                let accepted = try await store.startRun(sessionId: session.id, input: text, images: images,
+                                                         model: modelForRun, provider: providerForRun,
                                                          idempotencyKey: idempotencyKey)
                 connectionNote = nil
                 runId = accepted.runId
                 lastSeq = nil
                 store.saveActiveRun(sessionId: session.id, runId: accepted.runId, lastSeq: nil)
+                store.recordRunStarted(runId: accepted.runId, sessionId: session.id, model: modelForRun)
+                refreshRuns()
+                logEvent("run", "Run aceito: \(accepted.runId)")
                 statusLine = "Executando…"
                 await followRun(accepted.runId)
                 return
@@ -210,7 +267,7 @@ final class ChatModel: ObservableObject {
             }
         }
         if Task.isCancelled {
-            finishTurn(reload: true)
+            finishTurn(reload: true, status: "cancelled")
         }
     }
 
@@ -237,7 +294,7 @@ final class ChatModel: ObservableObject {
                    case .http(let code, _) = storeError, code == 404 {
                     if await checkTerminal(runId: runId) { return }
                     noticeText = "O servidor não tem mais os eventos deste run."
-                    finishTurn(reload: true)
+                    finishTurn(reload: true, status: "failed")
                     return
                 }
                 failures += 1
@@ -315,6 +372,7 @@ final class ChatModel: ObservableObject {
         switch name {
         case "message.delta":
             if let p = SSEPayloadDecoder.decode(RunDeltaEvent.self, from: ev), let d = p.delta {
+                if streamingText.isEmpty { logEvent("resposta", "Resposta começando a chegar") }
                 streamingText += d
             }
 
@@ -322,17 +380,20 @@ final class ChatModel: ObservableObject {
             if let p = SSEPayloadDecoder.decode(RunTextEvent.self, from: ev),
                let t = p.text, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 liveTools.append(LiveTool(name: "nota", preview: t, state: .done))
+                logEvent("nota", t)
             }
 
         case "reasoning.available":
             if let p = SSEPayloadDecoder.decode(RunTextEvent.self, from: ev),
                let t = p.text, !t.isEmpty {
+                if streamingReasoning.isEmpty { logEvent("raciocínio", String(t.prefix(300))) }
                 streamingReasoning = t
             }
 
         case "tool.started":
             if let p = SSEPayloadDecoder.decode(RunToolEvent.self, from: ev), let tool = p.tool {
                 liveTools.append(LiveTool(name: tool, preview: p.preview ?? "", state: .running))
+                logEvent("ferramenta", "▶ \(tool) \(p.preview ?? "")")
                 statusLine = "\(tool)…"
             }
 
@@ -349,6 +410,7 @@ final class ChatModel: ObservableObject {
                     liveTools.append(LiveTool(name: p.tool ?? "ferramenta",
                                               preview: p.preview ?? "", state: state))
                 }
+                logEvent("ferramenta", (failed ? "✗ " : "✓ ") + (p.tool ?? "ferramenta") + " " + (p.preview ?? ""))
                 statusLine = "Executando…"
             }
 
@@ -361,14 +423,23 @@ final class ChatModel: ObservableObject {
                     requestId: p.requestId,
                     command: p.command ?? p.description ?? "Ação requer aprovação",
                     choices: choices)
+                logEvent("aprovação", p.command ?? p.description ?? "Ação requer aprovação")
                 statusLine = "Aguardando aprovação"
             }
 
-        case "approval.responded", "run.steered", "subagent.start", "subagent.complete":
-            break
+        case "approval.responded":
+            logEvent("aprovação", "Resposta de aprovação enviada")
+
+        case "run.steered":
+            noticeText = "Instrução aplicada ao run"
+            logEvent("steer", "Instrução aplicada ao run")
+
+        case "subagent.start", "subagent.complete":
+            logEvent("subagente", name)
 
         case "replay.truncated":
             noticeText = "Alguns eventos antigos saíram do buffer do servidor; vou usar o resultado final."
+            logEvent("replay", "Buffer de eventos truncado no servidor")
 
         case "run.completed":
             if let p = SSEPayloadDecoder.decode(RunTerminalEvent.self, from: ev) {
@@ -381,7 +452,8 @@ final class ChatModel: ObservableObject {
                 }
                 if p.partial == true { noticeText = "Resposta parcial" }
             }
-            finishTurn(reload: true)
+            logEvent("fim", "Execução concluída")
+            finishTurn(reload: true, status: "completed")
             return true
 
         case "run.failed":
@@ -390,12 +462,14 @@ final class ChatModel: ObservableObject {
             } else {
                 errorText = "A execução falhou"
             }
-            finishTurn(reload: true)
+            logEvent("fim", "Execução falhou")
+            finishTurn(reload: true, status: "failed")
             return true
 
         case "run.cancelled", "run.interrupted":
             noticeText = "Execução interrompida"
-            finishTurn(reload: true)
+            logEvent("fim", "Execução interrompida")
+            finishTurn(reload: true, status: "cancelled")
             return true
 
         default:
@@ -413,7 +487,8 @@ final class ChatModel: ObservableObject {
                 if let out = st.output, !out.isEmpty { streamingText = out }
                 if status == "failed" { errorText = st.error ?? "A execução falhou" }
                 if status == "cancelled" || status == "interrupted" { noticeText = "Execução interrompida" }
-                finishTurn(reload: true)
+                logEvent("fim", "Status do run: \(status)")
+                finishTurn(reload: true, status: status == "interrupted" ? "cancelled" : status)
                 return true
             }
             return false
@@ -421,7 +496,7 @@ final class ChatModel: ObservableObject {
             if case .http(let code, _) = storeError, code == 404 {
                 store.clearActiveRun(sessionId: session.id, runId: runId)
                 noticeText = "Este run não existe mais no servidor."
-                finishTurn(reload: true)
+                finishTurn(reload: true, status: "failed")
                 return true
             }
             return false
@@ -473,7 +548,7 @@ final class ChatModel: ObservableObject {
         }
     }
 
-    private func finishTurn(reload: Bool) {
+    private func finishTurn(reload: Bool, status: String = "completed") {
         guard isRunning || runId != nil || store.activeRun(for: session.id) != nil else { return }
         isRunning = false
         statusLine = nil
@@ -483,6 +558,10 @@ final class ChatModel: ObservableObject {
         let activeId = runId
         runId = nil
         lastSeq = nil
+        if let activeId {
+            store.recordRunFinished(runId: activeId, status: status)
+            refreshRuns()
+        }
         store.clearActiveRun(sessionId: session.id, runId: activeId)
         let finalText = streamingText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !finalText.isEmpty {
@@ -534,7 +613,7 @@ final class ChatModel: ObservableObject {
             }
         } else {
             streamTask?.cancel()
-            finishTurn(reload: true)
+            finishTurn(reload: true, status: "cancelled")
         }
     }
 

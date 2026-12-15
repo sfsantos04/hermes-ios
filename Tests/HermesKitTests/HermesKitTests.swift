@@ -339,6 +339,20 @@ final class HermesKitTests: XCTestCase {
         XCTAssertTrue(body.contains("\"model\":\"m\""))
         XCTAssertTrue(body.contains("\"provider\":\"p\""))
 
+        // Multi-part: texto + imagem data URL no formato OpenAI (role/content array).
+        let withImage = String(decoding: try JSONEncoder().encode(
+            RunCreateBody(text: "veja", images: ["data:image/jpeg;base64,AAAA"],
+                          sessionId: "s1", model: "m", provider: "pr")), as: UTF8.self)
+        XCTAssertTrue(withImage.contains("\"role\":\"user\""))
+        XCTAssertTrue(withImage.contains("\"type\":\"image_url\""))
+        XCTAssertTrue(withImage.contains("\"image_url\":{\"url\":\"data:image/jpeg;base64,AAAA\"}"))
+        XCTAssertTrue(withImage.contains("\"type\":\"text\",\"text\":\"veja\""))
+
+        // Sem imagens continua mandando input como string.
+        let plain = String(decoding: try JSONEncoder().encode(
+            RunCreateBody(text: "oi", images: [], sessionId: nil)), as: UTF8.self)
+        XCTAssertTrue(plain.contains("\"input\":\"oi\""))
+
         let env = SSEPayloadDecoder.decode(RunEnvelope.self, from: SSEEvent(event: "message",
             data: "{\"event\":\"message.delta\",\"run_id\":\"run_abc\",\"timestamp\":1797349250.0,\"delta\":\"oi\",\"seq\":3}"))
         XCTAssertEqual(env?.event, "message.delta")
