@@ -40,8 +40,12 @@ final class ChatModel: ObservableObject {
     @Published var connectionNote: String?
     @Published var currentModel: String?
     @Published var currentProvider: String?
+    @Published var hasOlderMessages = false
+    @Published var loadingOlder = false
 
     private var runId: String?
+    private var olderOffset = 0
+    private let messagePageSize = 60
     private var lastSeq: Int?
     private var stopRequested = false
     private var streamTask: Task<Void, Never>?
@@ -77,7 +81,11 @@ final class ChatModel: ObservableObject {
             messages = cached
         }
         do {
-            messages = try await store.fetchMessages(sessionId: session.id)
+            let page = try await store.fetchMessages(sessionId: session.id, limit: messagePageSize, offset: 0)
+            messages = page.data
+            olderOffset = page.returned
+            hasOlderMessages = page.returned >= messagePageSize
+            store.cacheMessages(sessionId: session.id, page.data)
         } catch {
             let msg = (error as? HermesStoreError)?.message ?? error.localizedDescription
             if messages.isEmpty {
@@ -97,11 +105,44 @@ final class ChatModel: ObservableObject {
         resumeIfNeeded()
     }
 
+    /// Carrega o bloco anterior (mensagens mais antigas) e insere antes das atuais.
+    func loadOlderMessages() async {
+        guard hasOlderMessages, !loadingOlder else { return }
+        loadingOlder = true
+        defer { loadingOlder = false }
+        do {
+            let page = try await store.fetchMessages(sessionId: session.id, limit: messagePageSize,
+                                                      offset: olderOffset)
+            if !page.data.isEmpty {
+                messages = SessionFilter.mergeMessages(page.data, into: messages)
+                olderOffset += max(page.returned, page.data.count)
+                store.cacheMessages(sessionId: session.id, messages)
+            }
+            hasOlderMessages = page.returned >= messagePageSize
+        } catch {
+            // mantem o botao; tenta de novo no proximo toque
+        }
+    }
+
     private func reloadMessages() async {
-        if let fresh = try? await store.fetchMessages(sessionId: session.id) {
-            messages = fresh
+        let wanted = max(messagePageSize, min(messages.count, 200))
+        if let page = try? await store.fetchMessages(sessionId: session.id, limit: wanted, offset: 0) {
+            mergeLatest(page.data)
+            hasOlderMessages = hasOlderMessages || page.returned >= messagePageSize
+            store.cacheMessages(sessionId: session.id, messages)
             loadError = nil
         }
+    }
+
+    /// Substitui o bloco mais novo pelas versoes do servidor, mantendo as antigas ja carregadas
+    /// e descartando mensagens otimistas locais (id nil) que agora tem linha no servidor.
+    private func mergeLatest(_ fresh: [HermesMessage]) {
+        let freshIds = Set(fresh.compactMap { $0.id })
+        let older = messages.filter { m in
+            guard let id = m.id else { return false }
+            return !freshIds.contains(id)
+        }
+        messages = older + fresh
     }
 
     // MARK: - Send
@@ -211,7 +252,7 @@ final class ChatModel: ObservableObject {
 
     /// Lê o SSE do run. Devolve true se tratou um evento terminal.
     private func streamEvents(runId: String) async throws -> Bool {
-        guard let url = HermesEndpoint.url(base: store.baseURL, path: "/v1/runs/\(runId)/events") else {
+        guard let url = store.apiURL(path: "/v1/runs/\(runId)/events") else {
             throw HermesStoreError.badURL
         }
         // Keepalive do servidor chega a cada 10 s; 35 s de silencio significa socket

@@ -279,6 +279,9 @@ final class HermesKitTests: XCTestCase {
         let url = HermesEndpoint.url(base: "http://host:8642/", path: "/api/sessions",
                                      query: [("limit", "50"), ("offset", "0")])
         XCTAssertEqual(url?.absoluteString, "http://host:8642/api/sessions?limit=50&offset=0")
+        let prefixed = HermesEndpoint.url(base: "http://host:8642/p/deekseek/", path: "/api/sessions",
+                                          query: [("limit", "5")])
+        XCTAssertEqual(prefixed?.absoluteString, "http://host:8642/p/deekseek/api/sessions?limit=5")
         XCTAssertEqual(HermesEndpoint.sessionPath("abc", suffix: "/messages"), "/api/sessions/abc/messages")
     }
 

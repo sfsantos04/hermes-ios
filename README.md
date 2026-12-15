@@ -84,6 +84,18 @@ Resiliência para segundo plano, offline e oscilação:
   sozinha quando o servidor responde; o botão de parar cancela.
 - **Diagnóstico** — Ajustes mede `health` e `sessions` em ms na hora.
 
+## Perfis (multiplex) e carregamento rápido
+
+- **Perfil** — em Ajustes, campo "Perfil" (ex.: `deekseek`; vazio = padrão) e
+  "Chave do perfil". Com perfil, o app usa `/p/<perfil>/...` com a chave
+  `API_SERVER_KEY` do `.env` do próprio perfil (o gateway é fail-closed: sem chave
+  no perfil, `/p/<perfil>/` responde 401). O perfil deekseek foi habilitado assim
+  (chave gravada em `profiles/deekseek/.env`; backup `.env.bak-ios-profilekey`).
+- **Abertura rápida** — a conversa carrega primeiro as **últimas 60 mensagens**
+  (uma página, `order=latest`); um botão "Carregar mensagens anteriores" pagina
+  as antigas de 60 em 60. Antes, abrir uma sessão de 500 mensagens baixava 2,5 MB
+  de uma vez (1,1 MB em outra sessão) e travava a tela.
+
 ## Conexão que não derruba o agente
 
 Igual ao CLI, o trabalho roda no container (processo do gateway) e não dentro do app.

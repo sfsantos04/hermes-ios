@@ -12,6 +12,8 @@ struct SettingsView: View {
     @State private var confirmDisconnect = false
     @State private var probeText: String?
     @State private var probing = false
+    @State private var profileText = ""
+    @State private var profileKeyText = ""
 
     var body: some View {
         NavigationStack {
@@ -54,6 +56,32 @@ struct SettingsView: View {
                             .font(.system(size: 12))
                             .foregroundColor(isError ? Theme.danger : Theme.ok)
                     }
+                }
+
+                Section("Perfil") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Perfil do Hermes (vazio = padrão)")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Theme.muted)
+                        TextField("ex.: deekseek", text: $profileText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(size: 14, design: .monospaced))
+                            .foregroundColor(Theme.text)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Chave do perfil (API_SERVER_KEY do .env do perfil)")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(Theme.muted)
+                        SecureField("deixe vazio para manter a atual", text: $profileKeyText)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(size: 14, design: .monospaced))
+                            .foregroundColor(Theme.text)
+                    }
+                    Text("Com perfil preenchido, as requisições vão para /p/<perfil>/ usando a chave do próprio perfil. As conversas mudam conforme o perfil.")
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.muted)
                 }
 
                 Section("Lista de conversas") {
@@ -103,7 +131,7 @@ struct SettingsView: View {
                     HStack {
                         Text("Servidor")
                         Spacer()
-                        Text(store.baseURL)
+                        Text(store.requestBase)
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(Theme.muted)
                             .lineLimit(1)
@@ -124,7 +152,10 @@ struct SettingsView: View {
                         .foregroundColor(Theme.accent)
                 }
             }
-            .onAppear { urlText = store.baseURL }
+            .onAppear {
+                urlText = store.baseURL
+                profileText = store.profileName
+            }
             .confirmationDialog("Desconectar deste servidor?",
                                 isPresented: $confirmDisconnect,
                                 titleVisibility: .visible) {
@@ -153,37 +184,51 @@ struct SettingsView: View {
         testing = true
         status = nil
         Task {
-            if keyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                if store.updateBaseURL(urlText) {
-                    let result = await store.testCurrentConnection(base: urlText)
-                    switch result {
-                    case .success(let message):
-                        status = message
-                        isError = false
-                    case .failure(let error):
-                        status = error.message
-                        isError = true
-                    }
-                } else {
-                    status = "URL inválida"
-                    isError = true
-                }
+            let prof = profileText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let newApiKey = keyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let newProfileKey = profileKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            guard let rootBase = HermesEndpoint.normalizedBase(urlText) else {
+                status = "URL inválida"
+                isError = true
+                testing = false
+                return
+            }
+            let testBase = prof.isEmpty ? rootBase : rootBase + "/p/" + prof
+            let keyForTest: String
+            if !newProfileKey.isEmpty {
+                keyForTest = newProfileKey
+            } else if !prof.isEmpty {
+                keyForTest = store.currentProfileKey()
+            } else if !newApiKey.isEmpty {
+                keyForTest = newApiKey
             } else {
-                let result = await store.testConnection(base: urlText, key: keyText)
-                switch result {
-                case .success(let message):
-                    if store.saveConfig(base: urlText, key: keyText) {
-                        status = message
-                        isError = false
-                        keyText = ""
-                    } else {
-                        status = "Não foi possível salvar a chave no Keychain"
-                        isError = true
-                    }
-                case .failure(let error):
-                    status = error.message
+                keyForTest = store.currentApiKey()
+            }
+            guard !keyForTest.isEmpty else {
+                status = prof.isEmpty ? "Informe a chave da API" : "Informe a chave do perfil \(prof)"
+                isError = true
+                testing = false
+                return
+            }
+
+            let result = await store.testConnection(base: testBase, key: keyForTest)
+            switch result {
+            case .success(let message):
+                let savedProfile = store.saveProfile(name: prof, key: newProfileKey)
+                let savedBase = store.saveBaseAndApiKey(base: rootBase, key: newApiKey)
+                if savedProfile && savedBase {
+                    status = message + (prof.isEmpty ? "" : " · perfil \(prof)")
+                    isError = false
+                    keyText = ""
+                    profileKeyText = ""
+                } else {
+                    status = "Não foi possível salvar no Keychain (chave do perfil ausente?)"
                     isError = true
                 }
+            case .failure(let error):
+                status = error.message
+                isError = true
             }
             testing = false
         }

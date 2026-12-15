@@ -60,6 +60,26 @@ struct ChatView: View {
                         if let err = model.loadError {
                             banner(err, color: Theme.danger)
                         }
+                        if model.hasOlderMessages {
+                            Button {
+                                Task { await model.loadOlderMessages() }
+                            } label: {
+                                HStack {
+                                    Spacer()
+                                    if model.loadingOlder {
+                                        ProgressView().tint(Theme.accent)
+                                    } else {
+                                        Text("Carregar mensagens anteriores")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(Theme.muted)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.vertical, 8)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
                         ForEach(rows) { row in
                             switch row.kind {
                             case .message(let message):

@@ -3,9 +3,8 @@ import Foundation
 
 enum Keychain {
     private static let service = "br.sfsantos.hermes"
-    private static let account = "api-key"
 
-    private static var baseQuery: [String: Any] {
+    private static func baseQuery(account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -14,8 +13,8 @@ enum Keychain {
     }
 
     @discardableResult
-    static func save(_ value: String) -> Bool {
-        let query = baseQuery
+    static func save(_ value: String, account: String = "api-key") -> Bool {
+        let query = baseQuery(account: account)
         SecItemDelete(query as CFDictionary)
         var add = query
         add[kSecValueData as String] = Data(value.utf8)
@@ -23,8 +22,8 @@ enum Keychain {
         return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
     }
 
-    static func load() -> String? {
-        var query = baseQuery
+    static func load(account: String = "api-key") -> String? {
+        var query = baseQuery(account: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -33,7 +32,7 @@ enum Keychain {
         return String(data: data, encoding: .utf8)
     }
 
-    static func delete() {
-        SecItemDelete(baseQuery as CFDictionary)
+    static func delete(account: String = "api-key") {
+        SecItemDelete(baseQuery(account: account) as CFDictionary)
     }
 }

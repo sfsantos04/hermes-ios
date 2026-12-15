@@ -38,6 +38,7 @@ final class HermesStore: ObservableObject {
     static let shared = HermesStore()
 
     @Published var baseURL: String
+    @Published var profileName: String
     @Published var configured: Bool
     @Published var sessions: [HermesSession]
     @Published var isLoading = false
@@ -50,6 +51,7 @@ final class HermesStore: ObservableObject {
     @Published var networkGeneration = 0
 
     private(set) var apiKey: String
+    private(set) var profileKey: String
     private var offset = 0
     private let pageSize = 50
     private var activeRuns: [String: ActiveRunRecord]
@@ -62,11 +64,15 @@ final class HermesStore: ObservableObject {
         let storedBase = defaults.string(forKey: "hermes.baseURL") ?? ""
         let storedCron = defaults.bool(forKey: "hermes.showCron")
         let storedKey = Keychain.load() ?? ""
+        let storedProfile = defaults.string(forKey: "hermes.profile") ?? ""
+        let storedProfileKey = Keychain.load(account: "profile-key") ?? ""
         let storedRuns = Self.readCache([String: ActiveRunRecord].self, file: "active_runs.json") ?? [:]
         baseURL = storedBase
         showCron = storedCron
         apiKey = storedKey
-        configured = HermesEndpoint.normalizedBase(storedBase) != nil && !storedKey.isEmpty
+        profileName = storedProfile
+        profileKey = storedProfileKey
+        configured = HermesEndpoint.normalizedBase(storedBase) != nil && (!storedKey.isEmpty || !storedProfileKey.isEmpty)
         _sessions = Published(initialValue: Self.readCache([HermesSession].self, file: "sessions.json") ?? [])
         activeRuns = storedRuns
 
@@ -156,12 +162,28 @@ final class HermesStore: ObservableObject {
 
     // MARK: - Requests
 
+    /// Base efetiva: prefixo /p/<perfil> quando um perfil multiplexado esta selecionado.
+    var requestBase: String {
+        let p = profileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.isEmpty { return baseURL }
+        return baseURL + "/p/" + p
+    }
+
+    /// Chave efetiva: a do perfil quando definida, senao a do gateway.
+    var requestKey: String {
+        profileKey.isEmpty ? apiKey : profileKey
+    }
+
+    func apiURL(path: String, query: [(String, String)] = []) -> URL? {
+        HermesEndpoint.url(base: requestBase, path: path, query: query)
+    }
+
     func makeRequest(url: URL, method: String = "GET", body: Data? = nil,
                      accept: String = "application/json", key: String? = nil,
                      timeout: TimeInterval = 120) -> URLRequest {
         var r = URLRequest(url: url)
         r.httpMethod = method
-        r.setValue("Bearer \(key ?? apiKey)", forHTTPHeaderField: "Authorization")
+        r.setValue("Bearer \(key ?? requestKey)", forHTTPHeaderField: "Authorization")
         r.setValue(accept, forHTTPHeaderField: "Accept")
         if let body {
             r.httpBody = body
@@ -198,7 +220,7 @@ final class HermesStore: ObservableObject {
 
     func latencyProbe() async -> String {
         var parts: [String] = []
-        if let url = HermesEndpoint.url(base: baseURL, path: "/health") {
+        if let url = HermesEndpoint.url(base: requestBase, path: "/health") {
             let t0 = Date()
             do {
                 let (_, resp) = try await streamSession.data(for: makeRequest(url: url, timeout: 8))
@@ -209,7 +231,7 @@ final class HermesStore: ObservableObject {
                 parts.append("health sem resposta: \(error.localizedDescription)")
             }
         }
-        if let url = HermesEndpoint.url(base: baseURL, path: "/api/sessions", query: [("limit", "1")]) {
+        if let url = HermesEndpoint.url(base: requestBase, path: "/api/sessions", query: [("limit", "1")]) {
             let t0 = Date()
             do {
                 let (_, resp) = try await streamSession.data(for: makeRequest(url: url, timeout: 8))
@@ -264,7 +286,7 @@ final class HermesStore: ObservableObject {
     }
 
     func getJSON<T: Decodable>(_ type: T.Type, path: String, query: [(String, String)] = []) async throws -> T {
-        guard let url = HermesEndpoint.url(base: baseURL, path: path, query: query) else {
+        guard let url = HermesEndpoint.url(base: requestBase, path: path, query: query) else {
             throw HermesStoreError.badURL
         }
         return try await withRetry {
@@ -286,7 +308,7 @@ final class HermesStore: ObservableObject {
 
     func postJSON<T: Decodable, B: Encodable>(_ type: T.Type, method: String = "POST",
                                               path: String, body: B) async throws -> T {
-        guard let url = HermesEndpoint.url(base: baseURL, path: path) else {
+        guard let url = HermesEndpoint.url(base: requestBase, path: path) else {
             throw HermesStoreError.badURL
         }
         let payload = try JSONEncoder().encode(body)
@@ -306,7 +328,7 @@ final class HermesStore: ObservableObject {
 
     @discardableResult
     func rawRequest(method: String, path: String, body: Data? = nil) async throws -> Data {
-        guard let url = HermesEndpoint.url(base: baseURL, path: path) else {
+        guard let url = HermesEndpoint.url(base: requestBase, path: path) else {
             throw HermesStoreError.badURL
         }
         let perform: () async throws -> Data = {
@@ -386,17 +408,58 @@ final class HermesStore: ObservableObject {
     }
 
     func testCurrentConnection(base rawBase: String) async -> Result<String, HermesStoreError> {
-        await testConnection(base: rawBase, key: apiKey)
+        await testConnection(base: rawBase, key: requestKey)
+    }
+
+    func currentApiKey() -> String { apiKey }
+    func currentProfileKey() -> String { profileKey }
+
+    /// Salva o perfil selecionado ("" = default) e, se vier, a chave do perfil no Keychain.
+    @discardableResult
+    func saveProfile(name: String, key: String) -> Bool {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        profileName = clean
+        UserDefaults.standard.set(clean, forKey: "hermes.profile")
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty {
+            profileKey = ""
+            Keychain.delete(account: "profile-key")
+            return true
+        }
+        if !k.isEmpty {
+            guard Keychain.save(k, account: "profile-key") else { return false }
+            profileKey = k
+        }
+        return !profileKey.isEmpty
+    }
+
+    /// Salva a URL raiz e, se vier, a chave do gateway (string vazia mantem a atual).
+    @discardableResult
+    func saveBaseAndApiKey(base rawBase: String, key: String) -> Bool {
+        guard let base = HermesEndpoint.normalizedBase(rawBase) else { return false }
+        baseURL = base
+        UserDefaults.standard.set(base, forKey: "hermes.baseURL")
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !k.isEmpty {
+            guard Keychain.save(k) else { return false }
+            apiKey = k
+        }
+        configured = !apiKey.isEmpty || !profileKey.isEmpty
+        return true
     }
 
     func disconnect() {
         Keychain.delete()
+        Keychain.delete(account: "profile-key")
         apiKey = ""
+        profileKey = ""
         baseURL = ""
+        profileName = ""
         configured = false
         sessions = []
         modelOptions = nil
         UserDefaults.standard.removeObject(forKey: "hermes.baseURL")
+        UserDefaults.standard.removeObject(forKey: "hermes.profile")
     }
 
     // MARK: - Sessions
@@ -494,38 +557,32 @@ final class HermesStore: ObservableObject {
 
     // MARK: - Messages
 
-    func fetchMessages(sessionId: String) async throws -> [HermesMessage] {
-        var collected: [HermesMessage] = []
-        var pageOffset = 0
-        let limit = 500
-        let maxMessages = 3000
-        while pageOffset < maxMessages {
-            let page: MessagesPage = try await getJSON(
-                MessagesPage.self,
-                path: HermesEndpoint.sessionPath(sessionId, suffix: "/messages"),
-                query: [("limit", "\(limit)"), ("offset", "\(pageOffset)"), ("order", "latest")])
-            let chunk = page.data
-            if chunk.isEmpty { break }
-            collected.insert(contentsOf: chunk, at: 0)
-            let returned = page.pagination?.returned ?? chunk.count
-            if returned < limit { break }
-            pageOffset += returned
-        }
-        let merged = SessionFilter.mergeMessages([], into: collected)
-        saveMessagesCache(sessionId: sessionId, merged)
-        return merged
+    /// UMA pagina das mensagens mais recentes (order=latest) — offset 0 e o bloco mais novo.
+    /// O ChatModel pede 60 primeiro (abre rapido) e pagina as antigas sob demanda.
+    func fetchMessages(sessionId: String, limit: Int = 60,
+                       offset: Int = 0) async throws -> (data: [HermesMessage], returned: Int) {
+        let lim = min(max(limit, 1), 500)
+        let off = max(offset, 0)
+        let page: MessagesPage = try await getJSON(
+            MessagesPage.self,
+            path: HermesEndpoint.sessionPath(sessionId, suffix: "/messages"),
+            query: [("limit", "\(lim)"), ("offset", "\(off)"), ("order", "latest")])
+        let merged = SessionFilter.mergeMessages([], into: page.data)
+        return (merged, page.pagination?.returned ?? page.data.count)
+    }
+
+    func cacheMessages(sessionId: String, _ messages: [HermesMessage]) {
+        saveMessagesCache(sessionId: sessionId, messages)
     }
 
     // MARK: - Durable runs (/v1/runs)
 
-    /// Cria um run duravel ligado a sessao. Repete com a mesma Idempotency-Key
-    /// em falha transitoria, entao um POST que chegou mas perdeu a resposta nao duplica.
     /// Cria um run duravel ligado a sessao. UMA tentativa com timeout curto: quem
     /// repete e o ChatModel, sempre com a mesma Idempotency-Key (nao duplica) e sem
     /// deixar a tela esperando 2 minutos por um socket pendurado.
     func startRun(sessionId: String, input: String, model: String?, provider: String?,
                   idempotencyKey: String, timeout: TimeInterval = 12) async throws -> RunAccepted {
-        guard let url = HermesEndpoint.url(base: baseURL, path: "/v1/runs") else {
+        guard let url = HermesEndpoint.url(base: requestBase, path: "/v1/runs") else {
             throw HermesStoreError.badURL
         }
         let payload = try JSONEncoder().encode(

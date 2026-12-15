@@ -17,7 +17,10 @@ public enum HermesEndpoint {
     public static func url(base: String, path: String, query: [(String, String)] = []) -> URL? {
         guard let norm = normalizedBase(base) else { return nil }
         guard var comps = URLComponents(string: norm) else { return nil }
-        comps.path = path
+        // Preserva o prefixo do base (ex.: /p/deekseek) para perfis multiplexados.
+        var basePath = comps.path
+        while basePath.hasSuffix("/") { basePath.removeLast() }
+        comps.path = basePath + path
         if !query.isEmpty {
             comps.queryItems = query.map { URLQueryItem(name: $0.0, value: $0.1) }
         }
