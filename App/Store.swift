@@ -135,7 +135,7 @@ final class HermesStore: ObservableObject {
 
     private var keyCache: [UUID: String] = [:]
 
-    func key(for conn: HermesConnection) -> String {
+    func storedKey(for conn: HermesConnection) -> String {
         if let cached = keyCache[conn.id] { return cached }
         let value = Keychain.load(account: conn.keyAccount) ?? ""
         keyCache[conn.id] = value
@@ -148,12 +148,12 @@ final class HermesStore: ObservableObject {
     /// Chave efetiva da conexao ativa (gateway ou chave do proprio perfil).
     var requestKey: String {
         guard let conn = activeConnection else { return "" }
-        return key(for: conn)
+        return storedKey(for: conn)
     }
 
     var configured: Bool {
         guard let conn = activeConnection, HermesEndpoint.normalizedBase(conn.baseURL) != nil else { return false }
-        return !key(for: conn).isEmpty
+        return !storedKey(for: conn).isEmpty
     }
 
     private static func loadStoredConnections() -> [HermesConnection] {
@@ -201,7 +201,7 @@ final class HermesStore: ObservableObject {
         let newKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         let connID = id ?? UUID()
         let existing = connections.first(where: { $0.id == connID })
-        let effectiveKey = newKey.isEmpty ? (existing.map { key(for: $0) } ?? "") : newKey
+        let effectiveKey = newKey.isEmpty ? (existing.map { storedKey(for: $0) } ?? "") : newKey
         guard !effectiveKey.isEmpty else {
             return .failure(.network(cleanProfile.isEmpty ? "Informe a chave da API" : "Informe a chave do perfil \(cleanProfile)"))
         }
@@ -569,7 +569,7 @@ final class HermesStore: ObservableObject {
                 keyCache[active.id] = k
                 objectWillChange.send()
             }
-            return !key(for: active).isEmpty
+            return !storedKey(for: active).isEmpty
         }
         guard !k.isEmpty else { return false }
         let id = UUID()
