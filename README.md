@@ -43,6 +43,29 @@ O eixo em que este app ganha: **fala o mesmo protocolo do WebUI** (gateway API),
 incluindo worklog de ferramentas, aprovações e parada, com núcleo Swift testado
 em Linux e contrato verificado contra o servidor real.
 
+## Por que não usa o dashboard (9119)
+
+O `hermes dashboard` e o gateway são processos diferentes. Medido no servidor
+(atual, v0.21.6): com o container do dashboard em 536,4 MB de 536,9 MB de limite,
+`/login` e `/api/auth/providers` do 9119 passaram de 6 s sem resposta (uma sonda
+anterior deu timeout de 30 s), enquanto `GET /health` no 8642 respondeu em 1,3 ms
+e `GET /api/sessions` em 143 ms. Por isso o app fala só com o 8642 (o processo
+do gateway, que é quem executa os turnos do agente) e nunca com o 9119.
+
+O CLI nesta versão (0.21.6) não passa por HTTP: ele roda dentro do container e
+lê o `state.db` local. `hermes gateway attach --json` (protocolo WebSocket
+`hermes-gateway-v1` com tickets) só existe em versões mais novas — nesta imagem
+o subcomando `attach` nem existe. Então, para um cliente remoto, o caminho mais
+próximo do CLI é o gateway API no 8642, que é o que este app usa.
+
+Resiliência para oscilação do servidor:
+
+- `GET`/`DELETE` repetem em falha transitória (timeout, conexão perdida, 5xx/429)
+  com backoff de 1,5 s e 4 s; `POST` não repete para não duplicar efeitos.
+- Se o stream SSE cai no meio de um turno, o app avisa e recarrega a conversa
+  do servidor em vez de mostrar só erro.
+- Ajustes → Diagnóstico mede `health` e `sessions` em ms na hora.
+
 ## Estrutura
 
 ```
@@ -67,10 +90,10 @@ project.yml          projeto XcodeGen
 ## Verificação
 
 - `python3 tools/check_swift.py` — balanceamento de `App/`, `Sources/`, `Tests/`.
-- `python3 tools/conformance.py` — 34 checagens contra o gateway real
+- `python3 tools/conformance.py` — 37 checagens contra o gateway real
   (health, auth 401, capabilities, models, model options, sessões, criar/patchear/
-  apagar, lock de modelo, SSE completo, paginação `order=latest`, fork, stop).
-  Resultado medido: **34 PASS, 0 FAIL**.
+  apagar, lock de modelo, SSE completo, paginação `order=latest`, fork, stop real).
+  Resultado medido: **37 PASS, 0 FAIL**.
 - CI: job `core` roda `swift build && swift test` no `ubuntu-latest`;
   job `ipa` compila no `macos-15` com XcodeGen + `xcodebuild` sem assinatura e
   publica o IPA + sha256 como release.

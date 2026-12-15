@@ -1,4 +1,7 @@
 import XCTest
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 @testable import HermesKit
 
 final class HermesKitTests: XCTestCase {
@@ -305,5 +308,18 @@ final class HermesKitTests: XCTestCase {
         let modelJSON = String(decoding: chatWithModel, as: UTF8.self)
         XCTAssertTrue(modelJSON.contains("\"model\":\"deepseek-flash\""))
         XCTAssertTrue(modelJSON.contains("\"provider\":\"deepseek\""))
+    }
+
+    func testRetryPolicyClassifiesTransientFailures() {
+        XCTAssertTrue(RetryPolicy.isTransientStatus(503))
+        XCTAssertTrue(RetryPolicy.isTransientStatus(429))
+        XCTAssertTrue(RetryPolicy.isTransientStatus(408))
+        XCTAssertFalse(RetryPolicy.isTransientStatus(401))
+        XCTAssertFalse(RetryPolicy.isTransientStatus(404))
+        XCTAssertTrue(RetryPolicy.isTransient(URLError(.timedOut)))
+        XCTAssertTrue(RetryPolicy.isTransient(URLError(.networkConnectionLost)))
+        XCTAssertFalse(RetryPolicy.isTransient(URLError(.cancelled)))
+        XCTAssertFalse(RetryPolicy.isTransient(URLError(.badURL)))
+        XCTAssertEqual(RetryPolicy.delaysSeconds.count, 2)
     }
 }

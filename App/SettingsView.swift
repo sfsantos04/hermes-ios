@@ -10,6 +10,8 @@ struct SettingsView: View {
     @State private var isError = false
     @State private var testing = false
     @State private var confirmDisconnect = false
+    @State private var probeText: String?
+    @State private var probing = false
 
     var body: some View {
         NavigationStack {
@@ -68,6 +70,29 @@ struct SettingsView: View {
                     .tint(Theme.accent)
                 }
 
+                Section("Diagnóstico") {
+                    Button {
+                        probe()
+                    } label: {
+                        HStack {
+                            if probing { ProgressView() }
+                            Text(probing ? "Medindo…" : "Medir latência do gateway")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(Theme.accent)
+                        }
+                    }
+                    .disabled(probing)
+                    if let probeText {
+                        Text(probeText)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(Theme.muted)
+                            .textSelection(.enabled)
+                    }
+                    Text("O app fala direto com o gateway (porta 8642), sem o dashboard. Se a lista ou o chat falharem, compare aqui: health responde rápido = gateway ok.")
+                        .font(.system(size: 11))
+                        .foregroundColor(Theme.muted)
+                }
+
                 Section("Sobre") {
                     HStack {
                         Text("Versão")
@@ -113,6 +138,15 @@ struct SettingsView: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private func probe() {
+        probing = true
+        probeText = nil
+        Task {
+            probeText = await store.latencyProbe()
+            probing = false
+        }
     }
 
     private func testAndSave() {

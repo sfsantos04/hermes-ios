@@ -152,7 +152,12 @@ final class ChatModel: ObservableObject {
         } catch let urlError as URLError where urlError.code == .cancelled {
             finishTurn()
         } catch {
-            errorText = "Falha de rede: \(error.localizedDescription)"
+            if RetryPolicy.isTransient(error) {
+                noticeText = "Conexão caiu durante a execução. Atualizando a conversa…"
+                Task { [weak self] in await self?.reloadMessages() }
+            } else {
+                errorText = "Falha de rede: \(error.localizedDescription)"
+            }
         }
     }
 

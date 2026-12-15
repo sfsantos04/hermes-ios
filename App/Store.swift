@@ -4,11 +4,13 @@ import SwiftUI
 enum HermesStoreError: Error {
     case badURL
     case network(String)
+    case http(Int, String)
 
     var message: String {
         switch self {
         case .badURL: return "URL do servidor inválida"
         case .network(let m): return m
+        case .http(_, let m): return m
         }
     }
 }
@@ -53,7 +55,8 @@ final class HermesStore: ObservableObject {
     // MARK: - Requests
 
     func makeRequest(url: URL, method: String = "GET", body: Data? = nil,
-                     accept: String = "application/json", key: String? = nil) -> URLRequest {
+                     accept: String = "application/json", key: String? = nil,
+                     timeout: TimeInterval = 120) -> URLRequest {
         var r = URLRequest(url: url)
         r.httpMethod = method
         r.setValue("Bearer \(key ?? apiKey)", forHTTPHeaderField: "Authorization")
@@ -62,8 +65,60 @@ final class HermesStore: ObservableObject {
             r.httpBody = body
             r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        r.timeoutInterval = 120
+        r.timeoutInterval = timeout
         return r
+    }
+
+    private func isTransient(_ error: Error) -> Bool {
+        if let storeError = error as? HermesStoreError, case .http(let code, _) = storeError {
+            return RetryPolicy.isTransientStatus(code)
+        }
+        return RetryPolicy.isTransient(error)
+    }
+
+    /// Repete a operacao em falhas transitorias (timeout, conexao perdida, 5xx/429).
+    /// Use apenas em chamadas idempotentes (GET/DELETE).
+    private func withRetry<T>(_ operation: () async throws -> T) async throws -> T {
+        let attempts = RetryPolicy.delaysSeconds.count + 1
+        var lastError: Error = HermesStoreError.network("falha de rede")
+        for attempt in 0..<attempts {
+            do {
+                return try await operation()
+            } catch {
+                lastError = error
+                if !isTransient(error) || attempt == attempts - 1 { throw error }
+                let wait = RetryPolicy.delaysSeconds[attempt]
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            }
+        }
+        throw lastError
+    }
+
+    func latencyProbe() async -> String {
+        var parts: [String] = []
+        if let url = HermesEndpoint.url(base: baseURL, path: "/health") {
+            let t0 = Date()
+            do {
+                let (_, resp) = try await streamSession.data(for: makeRequest(url: url, timeout: 8))
+                let ms = Date().timeIntervalSince(t0) * 1000
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                parts.append(String(format: "health %d · %.0f ms", code, ms))
+            } catch {
+                parts.append("health sem resposta: \(error.localizedDescription)")
+            }
+        }
+        if let url = HermesEndpoint.url(base: baseURL, path: "/api/sessions", query: [("limit", "1")]) {
+            let t0 = Date()
+            do {
+                let (_, resp) = try await streamSession.data(for: makeRequest(url: url, timeout: 8))
+                let ms = Date().timeIntervalSince(t0) * 1000
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                parts.append(String(format: "sessions %d · %.0f ms", code, ms))
+            } catch {
+                parts.append("sessions sem resposta: \(error.localizedDescription)")
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 
     nonisolated func friendlyError(status: Int, data: Data) -> String {
@@ -110,17 +165,20 @@ final class HermesStore: ObservableObject {
         guard let url = HermesEndpoint.url(base: baseURL, path: path, query: query) else {
             throw HermesStoreError.badURL
         }
-        let (data, resp) = try await streamSession.data(for: makeRequest(url: url))
-        guard let http = resp as? HTTPURLResponse else {
-            throw HermesStoreError.network("Resposta inválida do servidor")
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            throw HermesStoreError.network(friendlyError(status: http.statusCode, data: data))
-        }
-        do {
-            return try decoder().decode(type, from: data)
-        } catch {
-            throw HermesStoreError.network("Decodificação falhou: \(Self.describe(error))")
+        return try await withRetry {
+            let (data, resp) = try await streamSession.data(for: makeRequest(url: url))
+            guard let http = resp as? HTTPURLResponse else {
+                throw HermesStoreError.network("Resposta inválida do servidor")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw HermesStoreError.http(http.statusCode,
+                                            friendlyError(status: http.statusCode, data: data))
+            }
+            do {
+                return try decoder().decode(type, from: data)
+            } catch {
+                throw HermesStoreError.network("Decodificação falhou: \(Self.describe(error))")
+            }
         }
     }
 
@@ -149,14 +207,21 @@ final class HermesStore: ObservableObject {
         guard let url = HermesEndpoint.url(base: baseURL, path: path) else {
             throw HermesStoreError.badURL
         }
-        let (data, resp) = try await streamSession.data(for: makeRequest(url: url, method: method, body: body))
-        guard let http = resp as? HTTPURLResponse else {
-            throw HermesStoreError.network("Resposta inválida do servidor")
+        let perform: () async throws -> Data = {
+            let (data, resp) = try await self.streamSession.data(for: self.makeRequest(url: url, method: method, body: body))
+            guard let http = resp as? HTTPURLResponse else {
+                throw HermesStoreError.network("Resposta inválida do servidor")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw HermesStoreError.http(http.statusCode,
+                                            self.friendlyError(status: http.statusCode, data: data))
+            }
+            return data
         }
-        guard (200..<300).contains(http.statusCode) else {
-            throw HermesStoreError.network(friendlyError(status: http.statusCode, data: data))
+        if method == "GET" || method == "DELETE" {
+            return try await withRetry(perform)
         }
-        return data
+        return try await perform()
     }
 
     // MARK: - Config
